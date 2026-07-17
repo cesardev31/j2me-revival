@@ -1,0 +1,30 @@
+# Go
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local configuration and generated indexes
+.env
+.codegraph/
+
+# User-supplied and copyrighted game content
+*.jar
+*.jad
+*.rom
+*.sav
+*.state
