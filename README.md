@@ -77,6 +77,17 @@ make build
 
 `make check` aplica formato y ejecuta `go vet` y todas las pruebas.
 
+La primera vertical funcional inspecciona un JAR suministrado por el usuario:
+
+```bash
+go run ./cmd/j2me-revival inspect "/ruta/al/juego.jar"
+go run ./cmd/j2me-revival disasm "/ruta/al/juego.jar" startApp
+go run ./cmd/j2me-revival verify "/ruta/al/juego.jar"
+```
+
+Estos comandos validan el paquete, cargan la clase MIDlet y permiten inspeccionar
+su bytecode con el decodificador propio. Todavía no ejecutan instrucciones.
+
 ## Configuración
 
 La configuración del proceso se obtiene del entorno y se valida al iniciar.

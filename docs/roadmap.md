@@ -8,9 +8,10 @@
 
 ## Fases siguientes
 
-1. Diseñar perfiles de dispositivo, modelo de memoria y ciclo de ejecución.
-2. Inspeccionar JAR/JAD y validar manifiestos sin ejecutar contenido.
-3. Implementar class loading y subconjuntos incrementales de la JVM.
+1. Inspeccionar JAR/JAD y validar manifiestos sin ejecutar contenido (JAR listo).
+2. Diseñar perfiles de dispositivo, modelo de memoria y ciclo de ejecución.
+3. Implementar class loading y subconjuntos incrementales de la JVM (classloader
+   y decodificador estructural listos; intérprete en preparación).
 4. Crear framebuffer y nearest-neighbor con pruebas de imagen deterministas.
 5. Añadir entrada virtual, audio y persistencia.
 6. Construir el adaptador FFI y la interfaz Flutter.
