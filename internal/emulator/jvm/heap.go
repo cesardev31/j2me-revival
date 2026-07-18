@@ -1,0 +1,350 @@
+package jvm
+
+import (
+	"fmt"
+	"sync"
+)
+
+// FieldKey uniquely identifies a declared JVM field.
+type FieldKey struct {
+	Owner      string
+	Name       string
+	Descriptor string
+}
+
+type heapKind uint8
+
+const (
+	heapObject heapKind = iota + 1
+	heapString
+	heapArray
+	heapClass
+	heapInputStream
+)
+
+type heapEntry struct {
+	kind             heapKind
+	className        string
+	fields           map[FieldKey]Value
+	text             string
+	representedClass string
+	component        string
+	elements         []Value
+	stream           []byte
+	streamPosition   int
+	streamClosed     bool
+}
+
+// Heap owns emulated objects behind stable numeric references.
+type Heap struct {
+	mu      sync.RWMutex
+	next    Reference
+	entries map[Reference]*heapEntry
+}
+
+func NewHeap() *Heap { return &Heap{next: 1, entries: make(map[Reference]*heapEntry)} }
+
+func (h *Heap) AllocateObject(className string) (Reference, error) {
+	if className == "" {
+		return 0, fmt.Errorf("class name is required")
+	}
+	return h.allocate(&heapEntry{kind: heapObject, className: className, fields: make(map[FieldKey]Value)}), nil
+}
+
+func (h *Heap) AllocateString(value string) Reference {
+	return h.allocate(&heapEntry{kind: heapString, className: "java/lang/String", fields: make(map[FieldKey]Value), text: value})
+}
+
+func (h *Heap) AllocateClassObject(className string) Reference {
+	return h.allocate(&heapEntry{kind: heapClass, className: "java/lang/Class", representedClass: className, fields: make(map[FieldKey]Value)})
+}
+
+func (h *Heap) AllocateInputStream(className string, data []byte) Reference {
+	return h.allocate(&heapEntry{kind: heapInputStream, className: className, stream: append([]byte(nil), data...), fields: make(map[FieldKey]Value)})
+}
+
+func (h *Heap) InitializeInputStream(reference Reference, data []byte) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return fmt.Errorf("unknown reference %d", reference)
+	}
+	entry.kind = heapInputStream
+	entry.stream = append([]byte(nil), data...)
+	entry.streamPosition = 0
+	entry.streamClosed = false
+	return nil
+}
+
+func (h *Heap) AllocateByteArray(value []byte) Reference {
+	elements := make([]Value, len(value))
+	for index, item := range value {
+		elements[index] = IntValue(int32(int8(item)))
+	}
+	return h.allocate(&heapEntry{kind: heapArray, className: "[B", component: "B", elements: elements})
+}
+
+// AllocateArray creates a zero-initialized one-dimensional JVM array.
+func (h *Heap) AllocateArray(component string, length int32) (Reference, error) {
+	if length < 0 {
+		return 0, fmt.Errorf("negative array length %d", length)
+	}
+	if length > 16<<20 {
+		return 0, fmt.Errorf("array length %d exceeds safety limit", length)
+	}
+	componentType, next, err := parseType(component, 0, false)
+	if err != nil || next != len(component) {
+		return 0, fmt.Errorf("invalid array component %q", component)
+	}
+	kind, err := valueKindForType(componentType)
+	if err != nil {
+		return 0, err
+	}
+	elements := make([]Value, int(length))
+	for index := range elements {
+		elements[index] = defaultValue(kind)
+	}
+	return h.allocate(&heapEntry{kind: heapArray, className: "[" + component, component: component, elements: elements}), nil
+}
+
+func (h *Heap) allocate(entry *heapEntry) Reference {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	reference := h.next
+	h.next++
+	h.entries[reference] = entry
+	return reference
+}
+
+func (h *Heap) ClassName(reference Reference) (string, error) {
+	entry, err := h.entry(reference)
+	if err != nil {
+		return "", err
+	}
+	return entry.className, nil
+}
+
+func (h *Heap) String(reference Reference) (string, error) {
+	entry, err := h.entry(reference)
+	if err != nil {
+		return "", err
+	}
+	if entry.kind != heapString {
+		return "", fmt.Errorf("reference %d is %s, not String", reference, entry.className)
+	}
+	return entry.text, nil
+}
+
+func (h *Heap) RepresentedClass(reference Reference) (string, error) {
+	entry, err := h.entry(reference)
+	if err != nil {
+		return "", err
+	}
+	if entry.kind != heapClass {
+		return "", fmt.Errorf("reference %d is %s, not Class", reference, entry.className)
+	}
+	return entry.representedClass, nil
+}
+
+func (h *Heap) ByteArray(reference Reference) ([]byte, error) {
+	entry, err := h.entry(reference)
+	if err != nil {
+		return nil, err
+	}
+	if entry.kind != heapArray || entry.component != "B" {
+		return nil, fmt.Errorf("reference %d is %s, not byte[]", reference, entry.className)
+	}
+	result := make([]byte, len(entry.elements))
+	for index, value := range entry.elements {
+		result[index] = byte(int8(value.raw))
+	}
+	return result, nil
+}
+
+func (h *Heap) WriteByteArray(reference Reference, offset int32, data []byte) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapArray || entry.component != "B" {
+		return fmt.Errorf("reference %d is not byte[]", reference)
+	}
+	if offset < 0 || int64(offset)+int64(len(data)) > int64(len(entry.elements)) {
+		return fmt.Errorf("byte-array range %d..%d exceeds length %d", offset, int64(offset)+int64(len(data)), len(entry.elements))
+	}
+	for index, item := range data {
+		entry.elements[int(offset)+index] = IntValue(int32(int8(item)))
+	}
+	return nil
+}
+
+func (h *Heap) ReadInputStream(reference Reference, destination []byte) (int, bool, error) {
+	if reference == 0 {
+		return 0, false, fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapInputStream {
+		return 0, false, fmt.Errorf("reference %d is not InputStream", reference)
+	}
+	if entry.streamClosed {
+		return 0, false, fmt.Errorf("input stream is closed")
+	}
+	if entry.streamPosition >= len(entry.stream) {
+		return 0, true, nil
+	}
+	count := copy(destination, entry.stream[entry.streamPosition:])
+	entry.streamPosition += count
+	return count, false, nil
+}
+
+func (h *Heap) SkipInputStream(reference Reference, amount int64) (int64, error) {
+	if reference == 0 {
+		return 0, fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapInputStream || entry.streamClosed {
+		return 0, fmt.Errorf("reference %d is not an open InputStream", reference)
+	}
+	if amount <= 0 {
+		return 0, nil
+	}
+	remaining := int64(len(entry.stream) - entry.streamPosition)
+	if amount > remaining {
+		amount = remaining
+	}
+	entry.streamPosition += int(amount)
+	return amount, nil
+}
+
+func (h *Heap) CloseInputStream(reference Reference) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapInputStream {
+		return fmt.Errorf("reference %d is not InputStream", reference)
+	}
+	entry.streamClosed = true
+	return nil
+}
+
+func (h *Heap) ArrayLength(reference Reference) (int32, error) {
+	entry, err := h.entry(reference)
+	if err != nil {
+		return 0, err
+	}
+	if entry.kind != heapArray {
+		return 0, fmt.Errorf("reference %d is not an array", reference)
+	}
+	return int32(len(entry.elements)), nil
+}
+
+func (h *Heap) ArrayLoad(reference Reference, index int32) (Value, string, error) {
+	if reference == 0 {
+		return Value{}, "", fmt.Errorf("null reference")
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapArray {
+		return Value{}, "", fmt.Errorf("reference %d is not an array", reference)
+	}
+	if index < 0 || int(index) >= len(entry.elements) {
+		return Value{}, "", fmt.Errorf("array index %d out of bounds for length %d", index, len(entry.elements))
+	}
+	return entry.elements[index], entry.component, nil
+}
+
+func (h *Heap) ArrayStore(reference Reference, index int32, value Value) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapArray {
+		return fmt.Errorf("reference %d is not an array", reference)
+	}
+	if index < 0 || int(index) >= len(entry.elements) {
+		return fmt.Errorf("array index %d out of bounds for length %d", index, len(entry.elements))
+	}
+	componentType, _, err := parseType(entry.component, 0, false)
+	if err != nil {
+		return err
+	}
+	kind, err := valueKindForType(componentType)
+	if err != nil || value.kind != kind {
+		return fmt.Errorf("cannot store %s in %s array", value.kind, entry.component)
+	}
+	switch entry.component {
+	case "Z":
+		value = IntValue(int32(value.raw) & 1)
+	case "B":
+		value = IntValue(int32(int8(value.raw)))
+	case "C":
+		value = IntValue(int32(uint16(value.raw)))
+	case "S":
+		value = IntValue(int32(int16(value.raw)))
+	}
+	entry.elements[index] = value
+	return nil
+}
+
+func (h *Heap) GetField(reference Reference, key FieldKey) (Value, bool, error) {
+	if reference == 0 {
+		return Value{}, false, fmt.Errorf("null reference")
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return Value{}, false, fmt.Errorf("unknown reference %d", reference)
+	}
+	value, ok := entry.fields[key]
+	return value, ok, nil
+}
+
+func (h *Heap) PutField(reference Reference, key FieldKey, value Value) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return fmt.Errorf("unknown reference %d", reference)
+	}
+	if entry.kind == heapArray {
+		return fmt.Errorf("array reference %d has no instance fields", reference)
+	}
+	entry.fields[key] = value
+	return nil
+}
+
+func (h *Heap) entry(reference Reference) (*heapEntry, error) {
+	if reference == 0 {
+		return nil, fmt.Errorf("null reference")
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return nil, fmt.Errorf("unknown reference %d", reference)
+	}
+	copy := *entry
+	copy.elements = append([]Value(nil), entry.elements...)
+	copy.stream = append([]byte(nil), entry.stream...)
+	return &copy, nil
+}

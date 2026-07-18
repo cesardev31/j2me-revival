@@ -62,6 +62,20 @@ LCD) no deben exigir cambios al consumidor.
 - La política concreta de concurrencia de `Engine` se fijará antes de su primera
   implementación y se documentará en la API.
 
+## Ejecución JVM incremental
+
+El intérprete ejecuta slices limitados por un presupuesto de instrucciones. Cada
+invocación posee un frame con PC, variables locales y operand stack; los valores
+son slots tipados y las referencias serán identificadores estables, nunca
+punteros Go. Esto permite integrar scheduling cooperativo y save states sin
+introducir estado global. CLDC 1.0 se implementa primero con enteros, longs y
+referencias; objetos, arrays, llamadas y excepciones se incorporan por capas.
+
+El heap usa identificadores numéricos estables para objetos, strings, objetos
+`Class` y arrays. Las llamadas nativas se registran explícitamente por
+clase/nombre/descriptor. La máquina ejecuta `<clinit>` una sola vez y respeta el
+orden superclass→subclass antes de operaciones que inicializan clases.
+
 ## Errores
 
 Los límites públicos retornan `api.Error`, que incluye un `ErrorCode` estable,

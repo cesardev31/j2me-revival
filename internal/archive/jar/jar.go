@@ -14,6 +14,7 @@ type Reader interface {
 	Inspect(context.Context, io.ReaderAt, int64) (api.GameMetadata, error)
 	OpenIcon(context.Context, io.ReaderAt, int64, string) (io.ReadCloser, error)
 	OpenClass(context.Context, io.ReaderAt, int64, string) (io.ReadCloser, error)
+	OpenResource(context.Context, io.ReaderAt, int64, string) (io.ReadCloser, error)
 	ClassNames(context.Context, io.ReaderAt, int64) ([]string, error)
 }
 
@@ -24,6 +25,7 @@ type Limits struct {
 	MaxManifestSize int64
 	MaxIconSize     int64
 	MaxClassSize    int64
+	MaxResourceSize int64
 }
 
 // DefaultLimits returns conservative limits that comfortably fit typical
@@ -35,5 +37,6 @@ func DefaultLimits() Limits {
 		MaxManifestSize: 1 << 20,
 		MaxIconSize:     8 << 20,
 		MaxClassSize:    8 << 20,
+		MaxResourceSize: 32 << 20,
 	}
 }

@@ -10,8 +10,9 @@
 
 1. Inspeccionar JAR/JAD y validar manifiestos sin ejecutar contenido (JAR listo).
 2. Diseñar perfiles de dispositivo, modelo de memoria y ciclo de ejecución.
-3. Implementar class loading y subconjuntos incrementales de la JVM (classloader
-   y decodificador estructural listos; intérprete en preparación).
+3. Implementar class loading y subconjuntos incrementales de la JVM (classloader,
+   intérprete, heap, arrays, campos, call stack e inicialización de clases listos;
+   librerías CLDC/MIDP en expansión).
 4. Crear framebuffer y nearest-neighbor con pruebas de imagen deterministas.
 5. Añadir entrada virtual, audio y persistencia.
 6. Construir el adaptador FFI y la interfaz Flutter.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"testing"
 
 	"github.com/j2me-revival/j2me-revival/api"
@@ -99,6 +100,35 @@ func TestInspectorListsClassesInStableOrder(t *testing.T) {
 	}
 	if len(names) != 2 || names[0] != "a.Helper" || names[1] != "example.GameMIDlet" {
 		t.Fatalf("class names = %v, want stable binary-name order", names)
+	}
+}
+
+func TestInspectorOpensResourceWithoutExtraction(t *testing.T) {
+	want := []byte("synthetic resource")
+	archive := buildArchive(t, map[string][]byte{
+		manifestPath:               []byte(validManifest),
+		"example/GameMIDlet.class": {0xca, 0xfe, 0xba, 0xbe},
+		"data/game.bin":            want,
+	})
+	reader, err := NewInspector().OpenResource(context.Background(), bytes.NewReader(archive), int64(len(archive)), "/data/game.bin")
+	if err != nil {
+		t.Fatalf("OpenResource returned an error: %v", err)
+	}
+	defer reader.Close()
+	got, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("resource = %q, %v; want %q", got, err, want)
+	}
+}
+
+func TestInspectorReportsMissingResource(t *testing.T) {
+	archive := buildArchive(t, map[string][]byte{
+		manifestPath:               []byte(validManifest),
+		"example/GameMIDlet.class": {0xca, 0xfe, 0xba, 0xbe},
+	})
+	_, err := NewInspector().OpenResource(context.Background(), bytes.NewReader(archive), int64(len(archive)), "missing")
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("error = %v, want fs.ErrNotExist", err)
 	}
 }
 

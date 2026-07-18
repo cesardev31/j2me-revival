@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"path"
 	"sort"
 	"strings"
@@ -127,6 +128,39 @@ func (i *Inspector) OpenClass(ctx context.Context, source io.ReaderAt, size int6
 	contents, err := openBounded(file, i.limits.MaxClassSize)
 	if err != nil {
 		return nil, api.NewError(api.ErrorCorruptPackage, "open class", err)
+	}
+	return io.NopCloser(bytes.NewReader(contents)), nil
+}
+
+// OpenResource returns one bounded archive resource without extracting it.
+func (i *Inspector) OpenResource(ctx context.Context, source io.ReaderAt, size int64, resourcePath string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, api.NewError(api.ErrorIO, "open resource", err)
+	}
+	normalized, err := normalizeResourcePath(resourcePath)
+	if err != nil {
+		return nil, api.NewError(api.ErrorInvalidArgument, "open resource", err)
+	}
+	archive, err := i.open(source, size)
+	if err != nil {
+		return nil, err
+	}
+	var found *zip.File
+	for _, file := range archive.File {
+		if file.Name != normalized {
+			continue
+		}
+		if found != nil {
+			return nil, api.NewError(api.ErrorCorruptPackage, "open resource", fmt.Errorf("duplicate resource %q", normalized))
+		}
+		found = file
+	}
+	if found == nil {
+		return nil, fmt.Errorf("resource %q: %w", normalized, fs.ErrNotExist)
+	}
+	contents, err := openBounded(found, i.limits.MaxResourceSize)
+	if err != nil {
+		return nil, api.NewError(api.ErrorCorruptPackage, "open resource", err)
 	}
 	return io.NopCloser(bytes.NewReader(contents)), nil
 }

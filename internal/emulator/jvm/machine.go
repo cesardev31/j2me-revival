@@ -1,0 +1,686 @@
+package jvm
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/j2me-revival/j2me-revival/internal/emulator/bytecode"
+	"github.com/j2me-revival/j2me-revival/internal/emulator/classfile"
+	"github.com/j2me-revival/j2me-revival/internal/emulator/classloader"
+)
+
+// Machine owns one isolated JVM heap, static field space, and native boundary.
+type Machine struct {
+	Loader  classloader.Loader
+	Heap    *Heap
+	Natives *NativeRegistry
+
+	interpreter *Interpreter
+	staticsMu   sync.RWMutex
+	statics     map[FieldKey]Value
+	initMu      sync.Mutex
+	initialized map[string]classInitialization
+	runnableMu  sync.Mutex
+	runnables   []Reference
+}
+
+// EnqueueRunnable schedules a Java Runnable for the future cooperative scheduler.
+func (m *Machine) EnqueueRunnable(reference Reference) error {
+	if reference == 0 {
+		return fmt.Errorf("cannot enqueue null Runnable")
+	}
+	if _, err := m.Heap.ClassName(reference); err != nil {
+		return err
+	}
+	m.runnableMu.Lock()
+	m.runnables = append(m.runnables, reference)
+	m.runnableMu.Unlock()
+	return nil
+}
+
+func (m *Machine) PendingRunnableCount() int {
+	m.runnableMu.Lock()
+	defer m.runnableMu.Unlock()
+	return len(m.runnables)
+}
+
+// DequeueRunnable returns the next cooperatively scheduled Runnable.
+func (m *Machine) DequeueRunnable() (Reference, bool) {
+	m.runnableMu.Lock()
+	defer m.runnableMu.Unlock()
+	if len(m.runnables) == 0 {
+		return 0, false
+	}
+	reference := m.runnables[0]
+	copy(m.runnables, m.runnables[1:])
+	m.runnables = m.runnables[:len(m.runnables)-1]
+	return reference, true
+}
+
+type classInitialization uint8
+
+const (
+	classInitializing classInitialization = iota + 1
+	classInitialized
+)
+
+// MachineResult describes a bounded call-stack execution.
+type MachineResult struct {
+	Reason       StopReason
+	Instructions uint64
+	Depth        int
+	Value        Value
+	HasValue     bool
+}
+
+// MissingMethodError is a linkage boundary that can be satisfied by either an
+// application class or a registered host implementation.
+type MissingMethodError struct {
+	ClassName  string
+	Name       string
+	Descriptor string
+}
+
+func (e *MissingMethodError) Error() string {
+	return fmt.Sprintf("method not found: %s.%s%s", e.ClassName, e.Name, e.Descriptor)
+}
+
+func NewMachine(loader classloader.Loader, heap *Heap, natives *NativeRegistry) *Machine {
+	if heap == nil {
+		heap = NewHeap()
+	}
+	if natives == nil {
+		natives = NewNativeRegistry()
+	}
+	return &Machine{Loader: loader, Heap: heap, Natives: natives, interpreter: NewInterpreter(), statics: make(map[FieldKey]Value), initialized: make(map[string]classInitialization)}
+}
+
+// Execute starts a Java method and runs its complete call stack for one budget.
+func (m *Machine) Execute(ctx context.Context, class *classfile.Class, method *classfile.Member, arguments []Value, budget uint64) (MachineResult, error) {
+	if m.Loader == nil || m.Heap == nil || m.Natives == nil {
+		return MachineResult{}, fmt.Errorf("machine dependencies are not configured")
+	}
+	if budget == 0 {
+		return MachineResult{}, fmt.Errorf("instruction budget must be positive")
+	}
+	initial, err := NewFrame(class, method, arguments)
+	if err != nil {
+		return MachineResult{}, err
+	}
+	frames := []*Frame{initial}
+	if method.Name != "<clinit>" {
+		if _, err := m.ensureInitialized(ctx, class.Name, &frames); err != nil {
+			return MachineResult{}, err
+		}
+	}
+	for executed := uint64(0); executed < budget; executed++ {
+		if err := ctx.Err(); err != nil {
+			return MachineResult{Instructions: executed, Depth: len(frames)}, err
+		}
+		frame := frames[len(frames)-1]
+		instruction, err := bytecode.StandardDecoder{}.Decode(frame.Method.Code.Bytecode, frame.pc)
+		if err != nil {
+			return MachineResult{Instructions: executed, Depth: len(frames)}, err
+		}
+		if isRuntimeOpcode(instruction.Opcode) {
+			if err := m.executeRuntime(ctx, &frames, frame, instruction); err != nil {
+				return MachineResult{Instructions: executed, Depth: len(frames)}, fmt.Errorf("execute %s.%s pc=%d %s: %w", frame.Class.Name, frame.Method.Name, frame.pc, instruction.Mnemonic, err)
+			}
+		} else {
+			if _, err := m.interpreter.Execute(ctx, frame, 1); err != nil {
+				return MachineResult{Instructions: executed, Depth: len(frames)}, err
+			}
+		}
+
+		for len(frames) > 0 && frames[len(frames)-1].returned {
+			completed := frames[len(frames)-1]
+			frames = frames[:len(frames)-1]
+			if completed.initializesClass != "" {
+				m.initMu.Lock()
+				m.initialized[completed.initializesClass] = classInitialized
+				m.initMu.Unlock()
+			}
+			if len(frames) == 0 {
+				return MachineResult{Reason: StopReturned, Instructions: executed + 1, Value: completed.result, HasValue: completed.hasResult}, nil
+			}
+			if completed.hasResult {
+				if err := frames[len(frames)-1].push(completed.result); err != nil {
+					return MachineResult{Instructions: executed + 1, Depth: len(frames)}, err
+				}
+			}
+		}
+	}
+	return MachineResult{Reason: StopBudgetExhausted, Instructions: budget, Depth: len(frames)}, nil
+}
+
+func isRuntimeOpcode(opcode byte) bool {
+	return opcode == 0x12 || opcode == 0x13 || opcode == 0x14 || opcode >= 0x2e && opcode <= 0x35 || opcode >= 0x4f && opcode <= 0x56 || opcode >= 0xb2 && opcode <= 0xb9 || opcode >= 0xbb && opcode <= 0xbe
+}
+
+func (m *Machine) executeRuntime(ctx context.Context, frames *[]*Frame, frame *Frame, instruction bytecode.Instruction) error {
+	index := constantIndex(instruction)
+	switch instruction.Opcode {
+	case 0x12, 0x13, 0x14:
+		value, err := m.loadConstant(frame.Class.Pool, index, instruction.Opcode)
+		if err != nil {
+			return err
+		}
+		if err := frame.push(value); err != nil {
+			return err
+		}
+		frame.pc += instruction.Size()
+	case 0xbb:
+		className, ok := frame.Class.Pool.ClassName(index)
+		if !ok {
+			return fmt.Errorf("invalid class constant %d", index)
+		}
+		if !isHostClass(className) {
+			if scheduled, err := m.ensureInitialized(ctx, className, frames); err != nil {
+				return err
+			} else if scheduled {
+				return nil
+			}
+		}
+		reference, err := m.Heap.AllocateObject(className)
+		if err != nil {
+			return err
+		}
+		if err := frame.push(ReferenceValue(reference)); err != nil {
+			return err
+		}
+		frame.pc += instruction.Size()
+	case 0xb2, 0xb3, 0xb4, 0xb5:
+		return m.executeField(ctx, frames, frame, instruction, index)
+	case 0xb6, 0xb7, 0xb8, 0xb9:
+		return m.executeInvoke(ctx, frames, frame, instruction, index)
+	case 0xbc, 0xbd, 0xbe, 0x2e, 0x2f, 0x32, 0x33, 0x34, 0x35, 0x4f, 0x50, 0x53, 0x54, 0x55, 0x56:
+		return m.executeArray(frame, instruction, index)
+	}
+	return nil
+}
+
+func (m *Machine) executeArray(frame *Frame, instruction bytecode.Instruction, index uint16) error {
+	var err error
+	switch instruction.Opcode {
+	case 0xbc:
+		length, popErr := popInt(frame)
+		if popErr != nil {
+			return popErr
+		}
+		component, ok := primitiveArrayComponent(instruction.Operands[0])
+		if !ok {
+			return fmt.Errorf("unsupported newarray type %d", instruction.Operands[0])
+		}
+		reference, allocateErr := m.Heap.AllocateArray(component, length)
+		if allocateErr != nil {
+			return allocateErr
+		}
+		err = frame.push(ReferenceValue(reference))
+	case 0xbd:
+		length, popErr := popInt(frame)
+		if popErr != nil {
+			return popErr
+		}
+		className, ok := frame.Class.Pool.ClassName(index)
+		if !ok {
+			return fmt.Errorf("invalid array class constant %d", index)
+		}
+		component := "L" + className + ";"
+		if strings.HasPrefix(className, "[") {
+			component = className
+		}
+		reference, allocateErr := m.Heap.AllocateArray(component, length)
+		if allocateErr != nil {
+			return allocateErr
+		}
+		err = frame.push(ReferenceValue(reference))
+	case 0xbe:
+		reference, popErr := popReference(frame)
+		if popErr != nil {
+			return popErr
+		}
+		length, lengthErr := m.Heap.ArrayLength(reference)
+		if lengthErr != nil {
+			return lengthErr
+		}
+		err = frame.push(IntValue(length))
+	case 0x2e, 0x2f, 0x32, 0x33, 0x34, 0x35:
+		arrayIndex, popErr := popInt(frame)
+		if popErr != nil {
+			return popErr
+		}
+		reference, popErr := popReference(frame)
+		if popErr != nil {
+			return popErr
+		}
+		value, component, loadErr := m.Heap.ArrayLoad(reference, arrayIndex)
+		if loadErr != nil {
+			return loadErr
+		}
+		if !arrayOpcodeMatches(instruction.Opcode, component) {
+			return fmt.Errorf("%s cannot load from %s array", instruction.Mnemonic, component)
+		}
+		err = frame.push(value)
+	case 0x4f, 0x50, 0x53, 0x54, 0x55, 0x56:
+		kind := arrayOpcodeKind(instruction.Opcode)
+		value, popErr := popKind(frame, kind)
+		if popErr != nil {
+			return popErr
+		}
+		arrayIndex, popErr := popInt(frame)
+		if popErr != nil {
+			return popErr
+		}
+		reference, popErr := popReference(frame)
+		if popErr != nil {
+			return popErr
+		}
+		_, component, loadErr := m.Heap.ArrayLoad(reference, arrayIndex)
+		if loadErr != nil {
+			return loadErr
+		}
+		if !arrayOpcodeMatches(instruction.Opcode, component) {
+			return fmt.Errorf("%s cannot store into %s array", instruction.Mnemonic, component)
+		}
+		err = m.Heap.ArrayStore(reference, arrayIndex, value)
+	}
+	if err == nil {
+		frame.pc += instruction.Size()
+	}
+	return err
+}
+
+func primitiveArrayComponent(arrayType byte) (string, bool) {
+	components := map[byte]string{4: "Z", 5: "C", 8: "B", 9: "S", 10: "I", 11: "J"}
+	component, ok := components[arrayType]
+	return component, ok
+}
+
+func arrayOpcodeKind(opcode byte) ValueKind {
+	if opcode == 0x2f || opcode == 0x50 {
+		return ValueLong
+	}
+	if opcode == 0x32 || opcode == 0x53 {
+		return ValueReference
+	}
+	return ValueInt
+}
+
+func arrayOpcodeMatches(opcode byte, component string) bool {
+	switch opcode {
+	case 0x2e, 0x4f:
+		return component == "I"
+	case 0x2f, 0x50:
+		return component == "J"
+	case 0x32, 0x53:
+		return strings.HasPrefix(component, "L") || strings.HasPrefix(component, "[")
+	case 0x33, 0x54:
+		return component == "B" || component == "Z"
+	case 0x34, 0x55:
+		return component == "C"
+	case 0x35, 0x56:
+		return component == "S"
+	default:
+		return false
+	}
+}
+
+func (m *Machine) loadConstant(pool classfile.ConstantPool, index uint16, opcode byte) (Value, error) {
+	constant, err := pool.Entry(index)
+	if err != nil {
+		return Value{}, err
+	}
+	switch constant.Tag {
+	case classfile.ConstantInteger:
+		if opcode == 0x14 {
+			return Value{}, fmt.Errorf("ldc2_w cannot load integer")
+		}
+		return IntValue(int32(constant.Bits)), nil
+	case classfile.ConstantLong:
+		if opcode != 0x14 {
+			return Value{}, fmt.Errorf("long constant requires ldc2_w")
+		}
+		return LongValue(int64(constant.Bits)), nil
+	case classfile.ConstantString:
+		text, ok := pool.UTF8(constant.First)
+		if !ok {
+			return Value{}, fmt.Errorf("invalid String constant %d", index)
+		}
+		return ReferenceValue(m.Heap.AllocateString(text)), nil
+	default:
+		return Value{}, fmt.Errorf("constant tag %d is not supported by ldc", constant.Tag)
+	}
+}
+
+func (m *Machine) executeField(ctx context.Context, frames *[]*Frame, frame *Frame, instruction bytecode.Instruction, index uint16) error {
+	reference, err := frame.Class.Pool.MemberReference(index)
+	if err != nil || reference.Tag != classfile.ConstantFieldRef {
+		return fmt.Errorf("invalid field reference %d", index)
+	}
+	key := FieldKey{Owner: reference.ClassName, Name: reference.Name, Descriptor: reference.Descriptor}
+	if instruction.Opcode == 0xb2 || instruction.Opcode == 0xb3 {
+		if scheduled, err := m.ensureInitialized(ctx, reference.ClassName, frames); err != nil {
+			return err
+		} else if scheduled {
+			return nil
+		}
+	}
+	fieldType, next, err := parseType(reference.Descriptor, 0, false)
+	if err != nil || next != len(reference.Descriptor) {
+		return fmt.Errorf("invalid field descriptor %q", reference.Descriptor)
+	}
+	kind, err := valueKindForType(fieldType)
+	if err != nil {
+		return err
+	}
+	switch instruction.Opcode {
+	case 0xb2:
+		value := m.staticValue(key, kind)
+		err = frame.push(value)
+	case 0xb3:
+		var value Value
+		value, err = popKind(frame, kind)
+		if err == nil {
+			m.staticsMu.Lock()
+			m.statics[key] = value
+			m.staticsMu.Unlock()
+		}
+	case 0xb4:
+		var object Reference
+		object, err = popReference(frame)
+		if err == nil {
+			var value Value
+			var found bool
+			value, found, err = m.Heap.GetField(object, key)
+			if err == nil && !found {
+				value = defaultValue(kind)
+			}
+			if err == nil {
+				err = frame.push(value)
+			}
+		}
+	case 0xb5:
+		var value Value
+		value, err = popKind(frame, kind)
+		if err == nil {
+			var object Reference
+			object, err = popReference(frame)
+			if err == nil {
+				err = m.Heap.PutField(object, key, value)
+			}
+		}
+	}
+	if err == nil {
+		frame.pc += instruction.Size()
+	}
+	return err
+}
+
+func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *Frame, instruction bytecode.Instruction, index uint16) error {
+	reference, err := caller.Class.Pool.MemberReference(index)
+	if err != nil || reference.Tag == classfile.ConstantFieldRef {
+		return fmt.Errorf("invalid method reference %d", index)
+	}
+	descriptor, err := ParseMethodDescriptor(reference.Descriptor)
+	if err != nil {
+		return err
+	}
+	if instruction.Opcode == 0xb8 {
+		if scheduled, err := m.ensureInitialized(ctx, reference.ClassName, frames); err != nil {
+			return err
+		} else if scheduled {
+			return nil
+		}
+	}
+	arguments := make([]Value, len(descriptor.Parameters))
+	for parameter := len(descriptor.Parameters) - 1; parameter >= 0; parameter-- {
+		kind, err := valueKindForType(descriptor.Parameters[parameter])
+		if err != nil {
+			return err
+		}
+		arguments[parameter], err = popKind(caller, kind)
+		if err != nil {
+			return err
+		}
+	}
+	static := instruction.Opcode == 0xb8
+	receiver := Reference(0)
+	if !static {
+		receiver, err = popReference(caller)
+		if err != nil {
+			return err
+		}
+		if receiver == 0 {
+			return fmt.Errorf("null receiver")
+		}
+	}
+
+	key := MethodKey{ClassName: reference.ClassName, Name: reference.Name, Descriptor: reference.Descriptor}
+	if native, ok := m.Natives.lookup(key); ok {
+		result, err := native(ctx, m, receiver, arguments)
+		if err != nil {
+			return err
+		}
+		if err := validateNativeResult(descriptor.Return, result); err != nil {
+			return fmt.Errorf("native %s.%s%s: %w", key.ClassName, key.Name, key.Descriptor, err)
+		}
+		if result.HasValue {
+			if err := caller.push(result.Value); err != nil {
+				return err
+			}
+		}
+		caller.pc += instruction.Size()
+		return nil
+	}
+
+	startClass := reference.ClassName
+	if instruction.Opcode == 0xb6 || instruction.Opcode == 0xb9 {
+		startClass, err = m.Heap.ClassName(receiver)
+		if err != nil {
+			return err
+		}
+	}
+	class, method, err := m.resolveMethod(ctx, startClass, reference.Name, reference.Descriptor)
+	if err != nil {
+		if instruction.Opcode != 0xb6 && instruction.Opcode != 0xb9 {
+			return err
+		}
+		native, found, nativeErr := m.resolveVirtualNative(ctx, startClass, reference.Name, reference.Descriptor)
+		if nativeErr != nil {
+			return nativeErr
+		}
+		if !found {
+			return err
+		}
+		result, nativeErr := native(ctx, m, receiver, arguments)
+		if nativeErr != nil {
+			return nativeErr
+		}
+		if nativeErr := validateNativeResult(descriptor.Return, result); nativeErr != nil {
+			return nativeErr
+		}
+		if result.HasValue {
+			if nativeErr := caller.push(result.Value); nativeErr != nil {
+				return nativeErr
+			}
+		}
+		caller.pc += instruction.Size()
+		return nil
+	}
+	locals := arguments
+	if !static {
+		locals = append([]Value{ReferenceValue(receiver)}, arguments...)
+	}
+	callee, err := NewFrame(class, method, locals)
+	if err != nil {
+		return err
+	}
+	caller.pc += instruction.Size()
+	*frames = append(*frames, callee)
+	return nil
+}
+
+func (m *Machine) resolveVirtualNative(ctx context.Context, className, name, descriptor string) (NativeMethod, bool, error) {
+	for current := className; current != ""; {
+		if native, found := m.Natives.lookup(MethodKey{ClassName: current, Name: name, Descriptor: descriptor}); found {
+			return native, true, nil
+		}
+		if isHostClass(current) {
+			current = hostSuperclass(current)
+			continue
+		}
+		class, err := m.Loader.Load(ctx, current)
+		if err != nil {
+			return nil, false, err
+		}
+		current = class.SuperName
+	}
+	return nil, false, nil
+}
+
+func validateNativeResult(returnType JVMType, result NativeResult) error {
+	if returnType.Kind == TypeVoid {
+		if result.HasValue {
+			return fmt.Errorf("void method returned a value")
+		}
+		return nil
+	}
+	if !result.HasValue {
+		return fmt.Errorf("non-void method returned no value")
+	}
+	kind, err := valueKindForType(returnType)
+	if err != nil {
+		return err
+	}
+	if result.Value.kind != kind {
+		return fmt.Errorf("returned %s, want %s", result.Value.kind, kind)
+	}
+	return nil
+}
+
+func (m *Machine) resolveMethod(ctx context.Context, className, name, descriptor string) (*classfile.Class, *classfile.Member, error) {
+	for current := className; current != ""; {
+		if isHostClass(current) {
+			break
+		}
+		class, err := m.Loader.Load(ctx, current)
+		if err != nil {
+			return nil, nil, err
+		}
+		if method, found := class.FindMethod(name, descriptor); found {
+			return class, method, nil
+		}
+		current = class.SuperName
+		if isHostClass(current) {
+			break
+		}
+	}
+	return nil, nil, &MissingMethodError{ClassName: className, Name: name, Descriptor: descriptor}
+}
+
+func (m *Machine) ensureInitialized(ctx context.Context, className string, frames *[]*Frame) (bool, error) {
+	if className == "" || isHostClass(className) || strings.HasPrefix(className, "[") {
+		return false, nil
+	}
+	m.initMu.Lock()
+	state := m.initialized[className]
+	m.initMu.Unlock()
+	if state == classInitialized || state == classInitializing {
+		return false, nil
+	}
+
+	chain := make([]*classfile.Class, 0)
+	for current := className; current != "" && !isHostClass(current); {
+		m.initMu.Lock()
+		state = m.initialized[current]
+		m.initMu.Unlock()
+		if state == classInitialized || state == classInitializing {
+			break
+		}
+		class, err := m.Loader.Load(ctx, current)
+		if err != nil {
+			return false, err
+		}
+		chain = append(chain, class)
+		current = class.SuperName
+	}
+	if len(chain) == 0 {
+		return false, nil
+	}
+	for _, class := range chain {
+		m.initMu.Lock()
+		m.initialized[class.Name] = classInitializing
+		m.initMu.Unlock()
+		method, found := class.FindMethod("<clinit>", "()V")
+		if !found {
+			method = &classfile.Member{Name: "<clinit>", Descriptor: "()V", Code: &classfile.Code{Bytecode: []byte{0xb1}}}
+		}
+		frame, err := NewFrame(class, method, nil)
+		if err != nil {
+			return false, err
+		}
+		frame.initializesClass = class.Name
+		*frames = append(*frames, frame)
+	}
+	return true, nil
+}
+
+func (m *Machine) staticValue(key FieldKey, kind ValueKind) Value {
+	m.staticsMu.RLock()
+	value, found := m.statics[key]
+	m.staticsMu.RUnlock()
+	if found {
+		return value
+	}
+	return defaultValue(kind)
+}
+
+func defaultValue(kind ValueKind) Value {
+	switch kind {
+	case ValueInt:
+		return IntValue(0)
+	case ValueLong:
+		return LongValue(0)
+	case ValueReference:
+		return ReferenceValue(0)
+	default:
+		return Value{}
+	}
+}
+
+func constantIndex(instruction bytecode.Instruction) uint16 {
+	if len(instruction.Operands) == 0 {
+		return 0
+	}
+	if len(instruction.Operands) == 1 {
+		return uint16(instruction.Operands[0])
+	}
+	return uint16(instruction.Operands[0])<<8 | uint16(instruction.Operands[1])
+}
+
+func isHostClass(name string) bool {
+	return strings.HasPrefix(name, "java/") || strings.HasPrefix(name, "javax/")
+}
+
+func hostSuperclass(name string) string {
+	switch name {
+	case "javax/microedition/lcdui/game/GameCanvas":
+		return "javax/microedition/lcdui/Canvas"
+	case "javax/microedition/lcdui/Canvas":
+		return "javax/microedition/lcdui/Displayable"
+	case "javax/microedition/lcdui/Displayable", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer":
+		return "java/lang/Object"
+	case "java/io/ByteArrayInputStream":
+		return "java/io/InputStream"
+	case "java/io/InputStream":
+		return "java/lang/Object"
+	case "java/lang/Thread":
+		return "java/lang/Object"
+	case "javax/microedition/lcdui/Display":
+		return "java/lang/Object"
+	default:
+		return ""
+	}
+}

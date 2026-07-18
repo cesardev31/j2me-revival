@@ -48,6 +48,10 @@ func (f *fakeArchive) OpenClass(context.Context, io.ReaderAt, int64, string) (io
 	return io.NopCloser(bytes.NewReader(f.class)), nil
 }
 
+func (f *fakeArchive) OpenResource(context.Context, io.ReaderAt, int64, string) (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(nil)), nil
+}
+
 func (*fakeArchive) ClassNames(context.Context, io.ReaderAt, int64) ([]string, error) {
 	return []string{"Test"}, nil
 }

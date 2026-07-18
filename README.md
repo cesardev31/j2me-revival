@@ -83,6 +83,7 @@ La primera vertical funcional inspecciona un JAR suministrado por el usuario:
 go run ./cmd/j2me-revival inspect "/ruta/al/juego.jar"
 go run ./cmd/j2me-revival disasm "/ruta/al/juego.jar" startApp
 go run ./cmd/j2me-revival verify "/ruta/al/juego.jar"
+go run ./cmd/j2me-revival probe "/ruta/al/juego.jar"
 ```
 
 Estos comandos validan el paquete, cargan la clase MIDlet y permiten inspeccionar
