@@ -76,6 +76,12 @@ El heap usa identificadores numéricos estables para objetos, strings, objetos
 clase/nombre/descriptor. La máquina ejecuta `<clinit>` una sola vez y respeta el
 orden superclass→subclass antes de operaciones que inicializan clases.
 
+Los recursos se leen mediante `resources.Provider`; `Class.getResourceAsStream`
+resuelve rutas Java pero nunca conoce archivos del host. Los streams conservan
+su cursor dentro del heap. `Thread.start()` encola un `Runnable` para scheduling
+cooperativo. Las excepciones originadas en natives se convierten en objetos Java
+y se despachan usando la exception table del método activo.
+
 ## Errores
 
 Los límites públicos retornan `api.Error`, que incluye un `ErrorCode` estable,

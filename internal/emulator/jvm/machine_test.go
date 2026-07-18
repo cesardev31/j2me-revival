@@ -82,6 +82,36 @@ func TestMachineInitializesClassBeforeStaticRead(t *testing.T) {
 	}
 }
 
+func TestMachineDispatchesNativeJavaExceptionToHandler(t *testing.T) {
+	pool := methodPool("A", "fail", "()I")
+	pool = append(pool,
+		classfile.Constant{Tag: classfile.ConstantUTF8, Text: "java/lang/Exception"},
+		classfile.Constant{Tag: classfile.ConstantClass, First: 7},
+	)
+	class := &classfile.Class{Name: "A", Pool: pool}
+	method := classfile.Member{Name: "main", Descriptor: "()I", Code: &classfile.Code{
+		MaxStack:   1,
+		Bytecode:   []byte{0xb8, 0x00, 0x06, 0x57, 0x10, 0x07, 0xac},
+		Exceptions: []classfile.ExceptionHandler{{StartPC: 0, EndPC: 3, HandlerPC: 3, CatchType: 8}},
+	}}
+	class.Methods = []classfile.Member{method}
+	registry := NewNativeRegistry()
+	if err := registry.Register(MethodKey{"A", "fail", "()I"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{}, &JavaException{ClassName: "java/lang/NumberFormatException", Message: "synthetic"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	machine := NewMachine(mapLoader{"A": class}, nil, registry)
+	result, err := machine.Execute(context.Background(), class, &class.Methods[0], nil, 20)
+	if err != nil {
+		t.Fatalf("Execute returned an error: %v", err)
+	}
+	value, err := result.Value.Int32()
+	if err != nil || value != 7 {
+		t.Fatalf("result = %d, %v; want handler result 7", value, err)
+	}
+}
+
 func TestCLDCNativesReturnMIDletPropertyBytes(t *testing.T) {
 	heap := NewHeap()
 	registry := NewCLDCNatives(map[string]string{"MIDlet-Version": "1.0.2"})

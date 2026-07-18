@@ -37,3 +37,21 @@ func TestHeapCopiesByteArrays(t *testing.T) {
 		t.Fatalf("heap bytes were mutated through caller slices: %v", second)
 	}
 }
+
+func TestHeapArrayCopySupportsOverlappingRanges(t *testing.T) {
+	heap := NewHeap()
+	reference := heap.AllocateByteArray([]byte{1, 2, 3, 4})
+	if err := heap.ArrayCopy(reference, 0, reference, 1, 3); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := heap.ByteArray(reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{1, 1, 2, 3}
+	for index := range want {
+		if contents[index] != want[index] {
+			t.Fatalf("ArrayCopy result = %v, want %v", contents, want)
+		}
+	}
+}

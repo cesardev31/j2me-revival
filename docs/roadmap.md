@@ -12,7 +12,8 @@
 2. Diseñar perfiles de dispositivo, modelo de memoria y ciclo de ejecución.
 3. Implementar class loading y subconjuntos incrementales de la JVM (classloader,
    intérprete, heap, arrays, campos, call stack e inicialización de clases listos;
-   librerías CLDC/MIDP en expansión).
+   recursos, streams, threads cooperativos y excepciones nativas iniciales listos;
+   RMS y librerías MIDP en expansión).
 4. Crear framebuffer y nearest-neighbor con pruebas de imagen deterministas.
 5. Añadir entrada virtual, audio y persistencia.
 6. Construir el adaptador FFI y la interfaz Flutter.

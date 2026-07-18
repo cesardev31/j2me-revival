@@ -302,6 +302,27 @@ func (h *Heap) ArrayStore(reference Reference, index int32, value Value) error {
 	return nil
 }
 
+// ArrayCopy copies a range with memmove semantics. Components must match; the
+// assignability rules for covariant object arrays will be added with full type
+// checking.
+func (h *Heap) ArrayCopy(source Reference, sourcePosition int32, destination Reference, destinationPosition int32, length int32) error {
+	if source == 0 || destination == 0 {
+		return &JavaException{ClassName: "java/lang/NullPointerException", Message: "arraycopy received null"}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sourceEntry := h.entries[source]
+	destinationEntry := h.entries[destination]
+	if sourceEntry == nil || destinationEntry == nil || sourceEntry.kind != heapArray || destinationEntry.kind != heapArray || sourceEntry.component != destinationEntry.component {
+		return &JavaException{ClassName: "java/lang/ArrayStoreException", Message: "arraycopy requires compatible arrays"}
+	}
+	if sourcePosition < 0 || destinationPosition < 0 || length < 0 || int64(sourcePosition)+int64(length) > int64(len(sourceEntry.elements)) || int64(destinationPosition)+int64(length) > int64(len(destinationEntry.elements)) {
+		return &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "arraycopy range is outside the array"}
+	}
+	copy(destinationEntry.elements[destinationPosition:destinationPosition+length], sourceEntry.elements[sourcePosition:sourcePosition+length])
+	return nil
+}
+
 func (h *Heap) GetField(reference Reference, key FieldKey) (Value, bool, error) {
 	if reference == 0 {
 		return Value{}, false, fmt.Errorf("null reference")

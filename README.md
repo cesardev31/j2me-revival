@@ -3,9 +3,10 @@
 Emulador moderno y abierto de Java ME, con un motor independiente escrito en
 Go y una interfaz prevista en Flutter.
 
-> **Estado:** fase de arquitectura. La JVM, el intérprete de bytecode, el audio
-> y el renderizado aún no están implementados; el proyecto todavía no ejecuta
-> juegos.
+> **Estado:** primera vertical de ejecución. El cargador, decodificador y un
+> subconjunto incremental de la JVM ya ejecutan el arranque de un MIDlet hasta
+> encontrar una API aún no implementada. LCDUI, audio y el renderizado del juego
+> siguen en desarrollo.
 
 ## Propósito y alcance legal
 
@@ -66,6 +67,7 @@ repositorio.
 ## Requisitos
 
 - Go 1.24 o superior.
+- Linux: SDL2 y sus cabeceras de desarrollo para la vista previa (`sdl2`).
 - Flutter estable (solo cuando comience el frontend).
 
 ## Comandos
@@ -86,8 +88,21 @@ go run ./cmd/j2me-revival verify "/ruta/al/juego.jar"
 go run ./cmd/j2me-revival probe "/ruta/al/juego.jar"
 ```
 
-Estos comandos validan el paquete, cargan la clase MIDlet y permiten inspeccionar
-su bytecode con el decodificador propio. Todavía no ejecutan instrucciones.
+Los tres primeros comandos inspeccionan el paquete y su bytecode. `probe`
+ejecuta constructor, `startApp` y el primer `Runnable` con un presupuesto
+acotado, e informa con precisión la siguiente frontera no implementada.
+
+En Linux puede comprobarse por separado la ruta pública RGBA -> SDL2:
+
+```bash
+go run ./cmd/j2me-preview
+go run ./cmd/j2me-preview --duration 5s
+```
+
+Esta ventana muestra un patrón diagnóstico animado y no pretende simular el
+juego. Su propósito es validar el adaptador de presentación sin acoplar SDL ni
+Flutter al motor. Los píxeles reales del juego se conectarán cuando LCDUI escriba
+en el framebuffer.
 
 ## Configuración
 

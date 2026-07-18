@@ -3,6 +3,7 @@ package jvm
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 )
 
@@ -78,6 +79,48 @@ func NewCLDCNatives(properties map[string]string) *NativeRegistry {
 		return NativeResult{Value: ReferenceValue(machine.Heap.AllocateClassObject(className)), HasValue: true}, nil
 	})
 	register(MethodKey{"java/lang/StringBuffer", "<init>", "()V"}, noOpConstructor)
+	integerValue := FieldKey{Owner: "java/lang/Integer", Name: "value", Descriptor: "I"}
+	register(MethodKey{"java/lang/Integer", "<init>", "(I)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		return NativeResult{}, machine.Heap.PutField(receiver, integerValue, arguments[0])
+	})
+	register(MethodKey{"java/lang/Integer", "intValue", "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		value, found, err := machine.Heap.GetField(receiver, integerValue)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if !found {
+			value = IntValue(0)
+		}
+		return NativeResult{Value: value, HasValue: true}, nil
+	})
+	register(MethodKey{"java/lang/Integer", "byteValue", "()B"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		value, found, err := machine.Heap.GetField(receiver, integerValue)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if !found {
+			value = IntValue(0)
+		}
+		return NativeResult{Value: IntValue(int32(int8(value.raw))), HasValue: true}, nil
+	})
+	register(MethodKey{"java/lang/Integer", "parseInt", "(Ljava/lang/String;)I"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		reference, err := arguments[0].Reference()
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if reference == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NumberFormatException", Message: "null"}
+		}
+		text, err := machine.Heap.String(reference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		parsed, err := strconv.ParseInt(text, 10, 32)
+		if err != nil {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NumberFormatException", Message: text}
+		}
+		return NativeResult{Value: IntValue(int32(parsed)), HasValue: true}, nil
+	})
 	threadTarget := FieldKey{Owner: "java/lang/Thread", Name: "target", Descriptor: "Ljava/lang/Runnable;"}
 	register(MethodKey{"java/lang/Thread", "<init>", "(Ljava/lang/Runnable;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		return NativeResult{}, machine.Heap.PutField(receiver, threadTarget, arguments[0])
@@ -128,6 +171,23 @@ func NewCLDCNatives(properties map[string]string) *NativeRegistry {
 	register(MethodKey{"java/lang/System", "currentTimeMillis", "()J"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		// A host clock will be injected when timing semantics are introduced.
 		return NativeResult{Value: LongValue(0), HasValue: true}, nil
+	})
+	register(MethodKey{"java/lang/System", "gc", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	})
+	register(MethodKey{"java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		source, err := arguments[0].Reference()
+		if err != nil {
+			return NativeResult{}, err
+		}
+		sourcePosition, _ := arguments[1].Int32()
+		destination, err := arguments[2].Reference()
+		if err != nil {
+			return NativeResult{}, err
+		}
+		destinationPosition, _ := arguments[3].Int32()
+		length, _ := arguments[4].Int32()
+		return NativeResult{}, machine.Heap.ArrayCopy(source, sourcePosition, destination, destinationPosition, length)
 	})
 
 	propertyCopy := make(map[string]string, len(properties))

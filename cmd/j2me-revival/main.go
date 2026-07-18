@@ -17,6 +17,8 @@ import (
 	"github.com/j2me-revival/j2me-revival/internal/emulator/classloader"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/jvm"
 	"github.com/j2me-revival/j2me-revival/internal/logger"
+	memorystore "github.com/j2me-revival/j2me-revival/internal/storage/memory"
+	rmsstore "github.com/j2me-revival/j2me-revival/internal/storage/rms"
 )
 
 func main() {
@@ -293,6 +295,16 @@ func probeJAR(ctx context.Context, filename string, output io.Writer) error {
 	natives := jvm.NewCLDCNatives(properties)
 	resourceProvider := jararchive.NewResourceProvider(inspector, file, info.Size())
 	if err := jvm.RegisterResourceNatives(natives, resourceProvider); err != nil {
+		return err
+	}
+	rmsService, err := rmsstore.New(memorystore.New(), metadata.Vendor+":"+metadata.Name)
+	if err != nil {
+		return err
+	}
+	if err := jvm.RegisterRMSNatives(natives, rmsService); err != nil {
+		return err
+	}
+	if err := jvm.RegisterLCDUIImageNatives(natives, jvm.NewImageStore()); err != nil {
 		return err
 	}
 	machine := jvm.NewMachine(loader, heap, natives)

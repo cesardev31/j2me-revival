@@ -1,12 +1,17 @@
 GO ?= go
 BINARY := bin/j2me-revival
+PREVIEW_BINARY := bin/j2me-preview
 
-.PHONY: all build check fmt test vet clean
+.PHONY: all build preview check fmt test vet clean
 
 all: check build
 
 build:
 	$(GO) build -o $(BINARY) ./cmd/j2me-revival
+
+preview:
+	$(GO) build -o $(PREVIEW_BINARY) ./cmd/j2me-preview
+	./$(PREVIEW_BINARY)
 
 fmt:
 	$(GO) fmt ./...
@@ -21,4 +26,3 @@ check: fmt vet test
 
 clean:
 	$(GO) clean -testcache
-

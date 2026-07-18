@@ -2,6 +2,7 @@ package jvm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -83,6 +84,17 @@ type MissingMethodError struct {
 	Descriptor string
 }
 
+// JavaException crosses native boundaries and is dispatched through the
+// current method's JVM exception table.
+type JavaException struct {
+	ClassName string
+	Message   string
+}
+
+func (e *JavaException) Error() string {
+	return fmt.Sprintf("%s: %s", e.ClassName, e.Message)
+}
+
 func (e *MissingMethodError) Error() string {
 	return fmt.Sprintf("method not found: %s.%s%s", e.ClassName, e.Name, e.Descriptor)
 }
@@ -126,6 +138,11 @@ func (m *Machine) Execute(ctx context.Context, class *classfile.Class, method *c
 		}
 		if isRuntimeOpcode(instruction.Opcode) {
 			if err := m.executeRuntime(ctx, &frames, frame, instruction); err != nil {
+				if handled, dispatchErr := m.handleJavaException(ctx, frame, err); dispatchErr != nil {
+					return MachineResult{Instructions: executed, Depth: len(frames)}, dispatchErr
+				} else if handled {
+					continue
+				}
 				return MachineResult{Instructions: executed, Depth: len(frames)}, fmt.Errorf("execute %s.%s pc=%d %s: %w", frame.Class.Name, frame.Method.Name, frame.pc, instruction.Mnemonic, err)
 			}
 		} else {
@@ -155,8 +172,47 @@ func (m *Machine) Execute(ctx context.Context, class *classfile.Class, method *c
 	return MachineResult{Reason: StopBudgetExhausted, Instructions: budget, Depth: len(frames)}, nil
 }
 
+func (m *Machine) handleJavaException(ctx context.Context, frame *Frame, failure error) (bool, error) {
+	var exception *JavaException
+	if !errors.As(failure, &exception) {
+		return false, nil
+	}
+	for _, handler := range frame.Method.Code.Exceptions {
+		if frame.pc < uint32(handler.StartPC) || frame.pc >= uint32(handler.EndPC) {
+			continue
+		}
+		matches := handler.CatchType == 0
+		if !matches {
+			catchClass, ok := frame.Class.Pool.ClassName(handler.CatchType)
+			if !ok {
+				return false, fmt.Errorf("invalid exception catch type %d", handler.CatchType)
+			}
+			var err error
+			matches, err = m.isAssignable(ctx, exception.ClassName, catchClass)
+			if err != nil {
+				return false, err
+			}
+		}
+		if !matches {
+			continue
+		}
+		reference, err := m.Heap.AllocateObject(exception.ClassName)
+		if err != nil {
+			return false, err
+		}
+		frame.stack = frame.stack[:0]
+		frame.stackSlots = 0
+		if err := frame.push(ReferenceValue(reference)); err != nil {
+			return false, err
+		}
+		frame.pc = uint32(handler.HandlerPC)
+		return true, nil
+	}
+	return false, nil
+}
+
 func isRuntimeOpcode(opcode byte) bool {
-	return opcode == 0x12 || opcode == 0x13 || opcode == 0x14 || opcode >= 0x2e && opcode <= 0x35 || opcode >= 0x4f && opcode <= 0x56 || opcode >= 0xb2 && opcode <= 0xb9 || opcode >= 0xbb && opcode <= 0xbe
+	return opcode == 0x12 || opcode == 0x13 || opcode == 0x14 || opcode >= 0x2e && opcode <= 0x35 || opcode >= 0x4f && opcode <= 0x56 || opcode >= 0xb2 && opcode <= 0xb9 || opcode >= 0xbb && opcode <= 0xbe || opcode == 0xc0 || opcode == 0xc1
 }
 
 func (m *Machine) executeRuntime(ctx context.Context, frames *[]*Frame, frame *Frame, instruction bytecode.Instruction) error {
@@ -197,8 +253,88 @@ func (m *Machine) executeRuntime(ctx context.Context, frames *[]*Frame, frame *F
 		return m.executeInvoke(ctx, frames, frame, instruction, index)
 	case 0xbc, 0xbd, 0xbe, 0x2e, 0x2f, 0x32, 0x33, 0x34, 0x35, 0x4f, 0x50, 0x53, 0x54, 0x55, 0x56:
 		return m.executeArray(frame, instruction, index)
+	case 0xc0, 0xc1:
+		return m.executeTypeCheck(ctx, frame, instruction, index)
 	}
 	return nil
+}
+
+func (m *Machine) executeTypeCheck(ctx context.Context, frame *Frame, instruction bytecode.Instruction, index uint16) error {
+	target, ok := frame.Class.Pool.ClassName(index)
+	if !ok {
+		return fmt.Errorf("invalid type constant %d", index)
+	}
+	reference, err := popReference(frame)
+	if err != nil {
+		return err
+	}
+	assignable := reference == 0
+	if reference != 0 {
+		actual, err := m.Heap.ClassName(reference)
+		if err != nil {
+			return err
+		}
+		assignable, err = m.isAssignable(ctx, actual, target)
+		if err != nil {
+			return err
+		}
+	}
+	if instruction.Opcode == 0xc0 {
+		if !assignable {
+			return fmt.Errorf("cannot cast reference %d to %s", reference, target)
+		}
+		err = frame.push(ReferenceValue(reference))
+	} else {
+		if reference == 0 {
+			assignable = false
+		}
+		value := int32(0)
+		if assignable {
+			value = 1
+		}
+		err = frame.push(IntValue(value))
+	}
+	if err == nil {
+		frame.pc += instruction.Size()
+	}
+	return err
+}
+
+func (m *Machine) isAssignable(ctx context.Context, actual, target string) (bool, error) {
+	if actual == target || target == "java/lang/Object" {
+		return true, nil
+	}
+	if strings.HasPrefix(actual, "[") {
+		return actual == target, nil
+	}
+	queue := []string{actual}
+	visited := make(map[string]struct{})
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if current == target {
+			return true, nil
+		}
+		if _, seen := visited[current]; seen {
+			continue
+		}
+		visited[current] = struct{}{}
+		if isHostClass(current) {
+			if parent := hostSuperclass(current); parent != "" {
+				queue = append(queue, parent)
+			}
+			continue
+		}
+		class, err := m.Loader.Load(ctx, current)
+		if err != nil {
+			return false, err
+		}
+		if class.SuperName != "" {
+			queue = append(queue, class.SuperName)
+		}
+		queue = append(queue, class.Interfaces...)
+	}
+	return false, nil
 }
 
 func (m *Machine) executeArray(frame *Frame, instruction bytecode.Instruction, index uint16) error {
@@ -670,7 +806,7 @@ func hostSuperclass(name string) string {
 		return "javax/microedition/lcdui/Canvas"
 	case "javax/microedition/lcdui/Canvas":
 		return "javax/microedition/lcdui/Displayable"
-	case "javax/microedition/lcdui/Displayable", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer":
+	case "javax/microedition/lcdui/Displayable", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer":
 		return "java/lang/Object"
 	case "java/io/ByteArrayInputStream":
 		return "java/io/InputStream"
@@ -678,7 +814,25 @@ func hostSuperclass(name string) string {
 		return "java/lang/Object"
 	case "java/lang/Thread":
 		return "java/lang/Object"
-	case "javax/microedition/lcdui/Display":
+	case "java/lang/NumberFormatException":
+		return "java/lang/IllegalArgumentException"
+	case "java/lang/IllegalArgumentException":
+		return "java/lang/RuntimeException"
+	case "java/lang/NullPointerException", "java/lang/ArrayStoreException", "java/lang/ArrayIndexOutOfBoundsException":
+		return "java/lang/RuntimeException"
+	case "java/lang/RuntimeException":
+		return "java/lang/Exception"
+	case "java/lang/Exception":
+		return "java/lang/Throwable"
+	case "java/lang/Throwable":
+		return "java/lang/Object"
+	case "javax/microedition/rms/RecordStoreNotFoundException", "javax/microedition/rms/InvalidRecordIDException", "javax/microedition/rms/RecordStoreNotOpenException":
+		return "javax/microedition/rms/RecordStoreException"
+	case "javax/microedition/rms/RecordStoreException":
+		return "java/lang/Exception"
+	case "javax/microedition/lcdui/Display", "javax/microedition/lcdui/Image", "javax/microedition/lcdui/Graphics":
+		return "java/lang/Object"
+	case "javax/microedition/rms/RecordStore":
 		return "java/lang/Object"
 	default:
 		return ""
