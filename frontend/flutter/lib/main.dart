@@ -43,6 +43,13 @@ typedef _CloseNative = ffi.Int32 Function(ffi.Uint64);
 typedef _CloseDart = int Function(int);
 typedef _KeyNative = ffi.Int32 Function(ffi.Uint64, ffi.Int32, ffi.Int32);
 typedef _KeyDart = int Function(int, int, int);
+typedef _PointerNative = ffi.Int32 Function(
+  ffi.Uint64,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+);
+typedef _PointerDart = int Function(int, int, int, int);
 typedef _AudioAvailableNative = ffi.Int32 Function(ffi.Uint64);
 typedef _AudioAvailableDart = int Function(int);
 typedef _StateNative = ffi.Int32 Function(ffi.Uint64);
@@ -114,15 +121,23 @@ class GameEntry {
 
   factory GameEntry.fromJson(Map<String, dynamic> json) {
     final encodedIcon = json['icon'] as String?;
+    final path = json['path'] as String;
+    var screenWidth = json['screenWidth'] as int? ?? 240;
+    var screenHeight = json['screenHeight'] as int? ?? 320;
+    final inferred = _inferDisplayProfile(path);
+    if (screenWidth == 240 && screenHeight == 320 && inferred != (240, 320)) {
+      screenWidth = inferred.$1;
+      screenHeight = inferred.$2;
+    }
     return GameEntry(
-      path: json['path'] as String,
+      path: path,
       name: json['name'] as String,
       vendor: json['vendor'] as String? ?? '',
       version: json['version'] as String? ?? '',
       icon: encodedIcon == null ? null : base64Decode(encodedIcon),
       isValid: json['isValid'] as bool? ?? true,
-      screenWidth: json['screenWidth'] as int? ?? 240,
-      screenHeight: json['screenHeight'] as int? ?? 320,
+      screenWidth: screenWidth,
+      screenHeight: screenHeight,
       sourceSize: json['sourceSize'] as int? ?? 0,
       modifiedMillis: json['modifiedMillis'] as int? ?? 0,
     );
@@ -157,6 +172,8 @@ class EngineBridge {
         .lookupFunction<_FrameInfoNative, _FrameInfoDart>('J2ME_FrameInfo');
     _close = _library.lookupFunction<_CloseNative, _CloseDart>('J2ME_Close');
     _key = _library.lookupFunction<_KeyNative, _KeyDart>('J2ME_Key');
+    _pointer =
+        _library.lookupFunction<_PointerNative, _PointerDart>('J2ME_Pointer');
     _audioAvailable =
         _library.lookupFunction<_AudioAvailableNative, _AudioAvailableDart>(
             'J2ME_AudioAvailable');
@@ -176,6 +193,7 @@ class EngineBridge {
   late final _FrameInfoDart _frameInfo;
   late final _CloseDart _close;
   late final _KeyDart _key;
+  late final _PointerDart _pointer;
   late final _AudioAvailableDart _audioAvailable;
   late final _StateDart _state;
   late final _LastErrorDart _lastError;
@@ -209,6 +227,8 @@ class EngineBridge {
   int close(int handle) => _close(handle);
   int key(int handle, int key, bool pressed) =>
       _key(handle, key, pressed ? 1 : 0);
+  int pointer(int handle, int x, int y, int action) =>
+      _pointer(handle, x, y, action);
   bool audioAvailable(int handle) => _audioAvailable(handle) == 1;
   int state(int handle) => _state(handle);
 
@@ -422,6 +442,14 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
     if (handle == null) return;
     if (_bridge!.key(handle, key, pressed) < 0 && mounted) {
       setState(() => _status = 'El juego rechazó la entrada del control.');
+    }
+  }
+
+  void _sendPointer(int x, int y, int action) {
+    final handle = _handle;
+    if (handle == null) return;
+    if (_bridge!.pointer(handle, x, y, action) < 0 && mounted) {
+      setState(() => _status = 'El juego rechazó la entrada táctil.');
     }
   }
 
@@ -819,6 +847,7 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
           audioAvailable: _audioAvailable,
           status: _status,
           onKeyChanged: _sendKey,
+          onPointerChanged: _sendPointer,
           onOpenLibrary: () => setState(() => _section = _AppSection.library),
         );
       case _AppSection.controls:
@@ -1041,6 +1070,7 @@ class _EmulatorWorkspace extends StatelessWidget {
     required this.audioAvailable,
     required this.status,
     required this.onKeyChanged,
+    required this.onPointerChanged,
     required this.onOpenLibrary,
   });
 
@@ -1052,6 +1082,7 @@ class _EmulatorWorkspace extends StatelessWidget {
   final bool audioAvailable;
   final String status;
   final void Function(int key, bool pressed) onKeyChanged;
+  final void Function(int x, int y, int action) onPointerChanged;
   final VoidCallback onOpenLibrary;
 
   @override
@@ -1082,6 +1113,7 @@ class _EmulatorWorkspace extends StatelessWidget {
           image: image,
           width: frameWidth,
           height: frameHeight,
+          onPointerChanged: onPointerChanged,
         );
         final controls = _GameControls(onKeyChanged: onKeyChanged);
         final header = _SessionHeader(
@@ -1192,12 +1224,17 @@ class _SessionHeader extends StatelessWidget {
 }
 
 class _DeviceScreen extends StatelessWidget {
-  const _DeviceScreen(
-      {required this.image, required this.width, required this.height});
+  const _DeviceScreen({
+    required this.image,
+    required this.width,
+    required this.height,
+    required this.onPointerChanged,
+  });
 
   final ui.Image? image;
   final int width;
   final int height;
+  final void Function(int x, int y, int action) onPointerChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -1212,14 +1249,39 @@ class _DeviceScreen extends StatelessWidget {
         ),
         child: AspectRatio(
           aspectRatio: width / height,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(14),
-            child: ColoredBox(
-              color: Colors.black,
-              child: image == null
-                  ? const Center(child: CircularProgressIndicator())
-                  : CustomPaint(painter: _FramePainter(image!)),
-            ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              void send(PointerEvent event, int action) {
+                final x =
+                    (event.localPosition.dx * width / constraints.maxWidth)
+                        .floor()
+                        .clamp(0, width - 1)
+                        .toInt();
+                final y =
+                    (event.localPosition.dy * height / constraints.maxHeight)
+                        .floor()
+                        .clamp(0, height - 1)
+                        .toInt();
+                onPointerChanged(x, y, action);
+              }
+
+              return ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerDown: (event) => send(event, 0),
+                  onPointerMove: (event) => send(event, 1),
+                  onPointerUp: (event) => send(event, 2),
+                  onPointerCancel: (event) => send(event, 2),
+                  child: ColoredBox(
+                    color: Colors.black,
+                    child: image == null
+                        ? const Center(child: CircularProgressIndicator())
+                        : CustomPaint(painter: _FramePainter(image!)),
+                  ),
+                ),
+              );
+            },
           ),
         ),
       ),
@@ -1490,6 +1552,10 @@ String _fileName(String path) {
 
 (int, int) _inferDisplayProfile(String path) {
   final normalized = path.toLowerCase().replaceAll('-', '_');
+  final explicit = RegExp(r'(\d{2,4})x(\d{2,4})').firstMatch(normalized);
+  if (explicit != null) {
+    return (int.parse(explicit.group(1)!), int.parse(explicit.group(2)!));
+  }
   if (normalized.contains('5800')) return (640, 360);
   return (240, 320);
 }

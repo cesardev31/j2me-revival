@@ -16,6 +16,7 @@ int j2me_resume(uint64_t handle);
 int j2me_stop(uint64_t handle);
 int j2me_reset(uint64_t handle);
 int j2me_key(uint64_t handle, int key, int pressed);
+int j2me_pointer(uint64_t handle, int x, int y, int action);
 int j2me_state(uint64_t handle);
 int j2me_copy_frame(uint64_t handle, uint8_t *destination, int capacity,
                     int *width, int *height, int *stride, uint64_t *sequence);

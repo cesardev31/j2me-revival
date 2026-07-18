@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/j2me-revival/j2me-revival/api"
 	jararchive "github.com/j2me-revival/j2me-revival/internal/archive/jar"
+	"github.com/j2me-revival/j2me-revival/internal/compatibility"
 	"github.com/j2me-revival/j2me-revival/internal/config"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/bootstrap"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/bytecode"
@@ -81,6 +84,21 @@ func run(arguments []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	case "compat":
+		if len(arguments) != 2 {
+			fmt.Fprintln(stderr, "compat requires one JAR or directory path")
+			printUsage(stderr)
+			return 2
+		}
+		missing, err := auditCompatibility(context.Background(), arguments[1], stdout)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if missing > 0 {
+			return 1
+		}
+		return 0
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -89,6 +107,47 @@ func run(arguments []string, stdout, stderr io.Writer) int {
 		printUsage(stderr)
 		return 2
 	}
+}
+
+func auditCompatibility(ctx context.Context, path string, output io.Writer) (int, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	paths := []string{path}
+	if info.IsDir() {
+		paths = nil
+		err = filepath.WalkDir(path, func(candidate string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !entry.IsDir() && strings.EqualFold(filepath.Ext(candidate), ".jar") {
+				paths = append(paths, candidate)
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, err
+		}
+		sort.Strings(paths)
+	}
+	if len(paths) == 0 {
+		return 0, fmt.Errorf("no JAR files found in %s", path)
+	}
+	missingTotal := 0
+	for _, filename := range paths {
+		report, err := compatibility.AuditJAR(ctx, filename)
+		if err != nil {
+			return missingTotal, fmt.Errorf("audit %s: %w", filename, err)
+		}
+		fmt.Fprintf(output, "%s: %d/%d host methods supported (%d classes)\n", report.Game, report.Supported, report.Referenced, report.Classes)
+		for _, missing := range report.Missing {
+			fmt.Fprintf(output, "  MISSING %s  used by %s\n", missing.String(), strings.Join(missing.UsedBy, ", "))
+		}
+		missingTotal += len(report.Missing)
+	}
+	fmt.Fprintf(output, "Compatibility audit: %d JAR(s), %d missing host method(s)\n", len(paths), missingTotal)
+	return missingTotal, nil
 }
 
 func inspectJAR(ctx context.Context, filename string, output io.Writer) error {
@@ -296,4 +355,5 @@ func printUsage(output io.Writer) {
 	fmt.Fprintln(output, "  j2me-revival disasm <game.jar> <method>")
 	fmt.Fprintln(output, "  j2me-revival verify <game.jar>")
 	fmt.Fprintln(output, "  j2me-revival probe <game.jar>")
+	fmt.Fprintln(output, "  j2me-revival compat <game.jar|directory>")
 }

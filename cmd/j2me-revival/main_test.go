@@ -26,4 +26,7 @@ func TestRunShowsHelp(t *testing.T) {
 	if !strings.Contains(stdout.String(), "inspect <game.jar>") {
 		t.Fatalf("stdout = %q, want inspect usage", stdout.String())
 	}
+	if !strings.Contains(stdout.String(), "compat <game.jar|directory>") {
+		t.Fatalf("stdout = %q, want compat usage", stdout.String())
+	}
 }

@@ -36,9 +36,14 @@ func RegisterResourceNatives(registry *NativeRegistry, provider resources.Provid
 		{"java/io/ByteArrayOutputStream", "write", "(I)V"}:                                      byteArrayOutputStreamWriteOne,
 		{"java/io/ByteArrayOutputStream", "write", "([BII)V"}:                                   byteArrayOutputStreamWriteRange,
 		{"java/io/ByteArrayOutputStream", "toByteArray", "()[B"}:                                byteArrayOutputStreamToByteArray,
+		{"java/io/ByteArrayOutputStream", "close", "()V"}:                                       byteArrayOutputStreamClose,
+		{"java/io/OutputStream", "write", "([B)V"}:                                              outputStreamWriteArray,
 		{"java/io/DataOutputStream", "<init>", "(Ljava/io/OutputStream;)V"}:                     dataOutputStreamInit,
 		{"java/io/DataOutputStream", "writeByte", "(I)V"}:                                       dataOutputStreamWriteByte,
 		{"java/io/DataOutputStream", "writeShort", "(I)V"}:                                      dataOutputStreamWriteShort,
+		{"java/io/DataOutputStream", "writeBoolean", "(Z)V"}:                                    dataOutputStreamWriteBoolean,
+		{"java/io/DataOutputStream", "writeInt", "(I)V"}:                                        dataOutputStreamWriteInt,
+		{"java/io/DataOutputStream", "close", "()V"}:                                            dataOutputStreamClose,
 		{"java/io/DataInputStream", "<init>", "(Ljava/io/InputStream;)V"}:                       dataInputStreamInit,
 		{"java/io/DataInputStream", "read", "()I"}:                                              dataInputStreamReadOne,
 		{"java/io/DataInputStream", "read", "([B)I"}:                                            dataInputStreamReadArray,
@@ -53,6 +58,8 @@ func RegisterResourceNatives(registry *NativeRegistry, provider resources.Provid
 		{"java/io/DataInputStream", "readShort", "()S"}:                                         dataInputStreamReadShort,
 		{"java/io/DataInputStream", "readInt", "()I"}:                                           dataInputStreamReadInt,
 		{"java/io/DataInputStream", "readUnsignedShort", "()I"}:                                 dataInputStreamReadUnsignedShort,
+		{"java/io/DataInputStream", "readBoolean", "()Z"}:                                       dataInputStreamReadBoolean,
+		{"java/io/DataInputStream", "readFully", "([B)V"}:                                       dataInputStreamReadFully,
 		{"java/io/DataInputStream", "skipBytes", "(I)I"}:                                        dataInputStreamSkipBytes,
 	}
 	for key, method := range registrations {
@@ -98,6 +105,12 @@ func resourceAsStream(provider resources.Provider) NativeMethod {
 		if err != nil {
 			return NativeResult{}, err
 		}
+		// Class.getResourceAsStream("/") names the class-path root rather than
+		// a file. A JAR cannot expose that directory as an InputStream, so the
+		// Java API result is null just like any other non-file resource.
+		if resourceName == "" {
+			return NativeResult{Value: ReferenceValue(0), HasValue: true}, nil
+		}
 		reader, err := provider.Open(ctx, resourceName)
 		if errors.Is(err, fs.ErrNotExist) {
 			return NativeResult{Value: ReferenceValue(0), HasValue: true}, nil
@@ -130,6 +143,9 @@ func resolveClassResource(className, requested string) (string, error) {
 		resourceName = path.Join(packageName, requested)
 	}
 	cleaned := path.Clean(resourceName)
+	if cleaned == "." && resourceName == "" {
+		return "", nil
+	}
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("invalid resource path %q", requested)
 	}
@@ -265,6 +281,22 @@ func byteArrayOutputStreamToByteArray(_ context.Context, machine *Machine, recei
 	return NativeResult{Value: ReferenceValue(machine.Heap.AllocateByteArray(contents)), HasValue: true}, nil
 }
 
+func byteArrayOutputStreamClose(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+	return NativeResult{}, nil
+}
+
+func outputStreamWriteArray(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	array, _ := arguments[0].Reference()
+	if array == 0 {
+		return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "output bytes are null"}
+	}
+	contents, err := machine.Heap.ByteArray(array)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	return NativeResult{}, machine.Heap.WriteByteOutput(receiver, contents)
+}
+
 var dataOutputStreamOutputKey = FieldKey{Owner: "java/io/DataOutputStream", Name: "out", Descriptor: "Ljava/io/OutputStream;"}
 
 func dataOutputStreamInit(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
@@ -299,6 +331,27 @@ func dataOutputStreamWriteShort(_ context.Context, machine *Machine, receiver Re
 	}
 	value, _ := arguments[0].Int32()
 	return NativeResult{}, machine.Heap.WriteByteOutput(output, []byte{byte(value >> 8), byte(value)})
+}
+
+func dataOutputStreamWriteBoolean(ctx context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	value := int32(0)
+	if arguments[0].raw != 0 {
+		value = 1
+	}
+	return dataOutputStreamWriteByte(ctx, machine, receiver, []Value{IntValue(value)})
+}
+
+func dataOutputStreamWriteInt(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	output, err := dataOutputStreamOutput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	value, _ := arguments[0].Int32()
+	return NativeResult{}, machine.Heap.WriteByteOutput(output, []byte{byte(value >> 24), byte(value >> 16), byte(value >> 8), byte(value)})
+}
+
+func dataOutputStreamClose(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+	return NativeResult{}, nil
 }
 
 var dataInputStreamInputKey = FieldKey{Owner: "java/io/DataInputStream", Name: "in", Descriptor: "Ljava/io/InputStream;"}
@@ -407,6 +460,43 @@ func dataInputStreamReadUTF(_ context.Context, machine *Machine, receiver Refere
 		return NativeResult{}, &JavaException{ClassName: "java/io/UTFDataFormatException", Message: err.Error()}
 	}
 	return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString(decoded)), HasValue: true}, nil
+}
+
+func dataInputStreamReadBoolean(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	contents, err := readInputStreamFully(machine, input, 1)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	return NativeResult{Value: IntValue(boolInt(contents[0] != 0)), HasValue: true}, nil
+}
+
+func dataInputStreamReadFully(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	destination, _ := arguments[0].Reference()
+	if destination == 0 {
+		return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "destination is null"}
+	}
+	length, err := machine.Heap.ArrayLength(destination)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	contents, err := readInputStreamFully(machine, input, int(length))
+	if err != nil {
+		return NativeResult{}, err
+	}
+	for index, value := range contents {
+		if err := machine.Heap.ArrayStore(destination, int32(index), IntValue(int32(int8(value)))); err != nil {
+			return NativeResult{}, err
+		}
+	}
+	return NativeResult{}, nil
 }
 
 func dataInputStreamReadUnsignedShort(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {

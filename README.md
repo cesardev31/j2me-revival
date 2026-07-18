@@ -86,11 +86,19 @@ go run ./cmd/j2me-revival inspect "/ruta/al/juego.jar"
 go run ./cmd/j2me-revival disasm "/ruta/al/juego.jar" startApp
 go run ./cmd/j2me-revival verify "/ruta/al/juego.jar"
 go run ./cmd/j2me-revival probe "/ruta/al/juego.jar"
+go run ./cmd/j2me-revival compat "/ruta/al/juego.jar"
+go run ./cmd/j2me-revival compat "/ruta/a/la/carpeta-de-juegos"
 ```
 
 Los tres primeros comandos inspeccionan el paquete y su bytecode. `probe`
 ejecuta constructor, `startApp` y el primer `Runnable` con un presupuesto
 acotado, e informa con precisión la siguiente frontera no implementada.
+
+`compat` no ejecuta los juegos: recorre todas las clases de uno o varios JAR,
+extrae sus referencias a APIs CLDC, MIDP y Nokia, y las compara con el catálogo
+real de métodos nativos del emulador. Devuelve la lista completa de enlaces
+faltantes agrupada por juego, para implementar compatibilidad por familias y
+usar el resultado como puerta de CI antes de las pruebas dinámicas.
 
 En Linux puede comprobarse por separado la ruta pública RGBA -> SDL2:
 

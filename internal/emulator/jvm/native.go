@@ -75,6 +75,22 @@ func (r *NativeRegistry) lookup(key MethodKey) (NativeMethod, bool) {
 	return method, ok
 }
 
+// Supports reports whether a host method can be linked by the runtime. Normal
+// virtual methods walk the emulated host hierarchy; constructors must exist on
+// the referenced class because invokespecial does not inherit them.
+func (r *NativeRegistry) Supports(key MethodKey) bool {
+	if key.Name == "<init>" {
+		_, found := r.lookup(key)
+		return found
+	}
+	for current := key.ClassName; current != ""; current = hostSuperclass(current) {
+		if _, found := r.lookup(MethodKey{ClassName: current, Name: key.Name, Descriptor: key.Descriptor}); found {
+			return true
+		}
+	}
+	return false
+}
+
 // NewCLDCNatives returns the minimal host library needed by the first MIDlet
 // constructor path. More Java ME APIs are registered by their own modules.
 func NewCLDCNatives(properties map[string]string) *NativeRegistry {
@@ -125,6 +141,9 @@ func NewCLDCNativesWithDisplay(properties map[string]string, clock Clock, displa
 	register(MethodKey{"java/io/PrintStream", "println", "(Ljava/lang/String;)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{}, nil
 	})
+	register(MethodKey{"java/io/PrintStream", "println", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	})
 	register(MethodKey{"com/nokia/mid/ui/DeviceControl", "setLights", "(II)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		// Desktop hosts do not expose the phone keypad/backlight. Treat the
 		// request as successfully applied so Nokia-targeted games keep running.
@@ -161,6 +180,17 @@ func NewCLDCNativesWithDisplay(properties map[string]string, clock Clock, displa
 	registerVectorNatives(register)
 	register(MethodKey{"java/lang/String", "<init>", "()V"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		return NativeResult{}, machine.Heap.InitializeString(receiver, "")
+	})
+	register(MethodKey{"java/lang/String", "<init>", "(Ljava/lang/String;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		source, _ := arguments[0].Reference()
+		if source == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "source String is null"}
+		}
+		text, err := machine.Heap.String(source)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{}, machine.Heap.InitializeString(receiver, text)
 	})
 	register(MethodKey{"java/lang/String", "<init>", "([BIILjava/lang/String;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		bytesReference, _ := arguments[0].Reference()
@@ -235,6 +265,10 @@ func NewCLDCNativesWithDisplay(properties map[string]string, clock Clock, displa
 	integerValue := FieldKey{Owner: "java/lang/Integer", Name: "value", Descriptor: "I"}
 	register(MethodKey{"java/lang/Integer", "<init>", "(I)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		return NativeResult{}, machine.Heap.PutField(receiver, integerValue, arguments[0])
+	})
+	shortValue := FieldKey{Owner: "java/lang/Short", Name: "value", Descriptor: "S"}
+	register(MethodKey{"java/lang/Short", "<init>", "(S)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		return NativeResult{}, machine.Heap.PutField(receiver, shortValue, arguments[0])
 	})
 	register(MethodKey{"java/lang/Integer", "intValue", "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		value, found, err := machine.Heap.GetField(receiver, integerValue)
@@ -346,6 +380,17 @@ func NewCLDCNativesWithDisplay(properties map[string]string, clock Clock, displa
 		return NativeResult{}, &SleepRequest{Duration: time.Duration(milliseconds) * time.Millisecond}
 	})
 	register(MethodKey{"javax/microedition/midlet/MIDlet", "<init>", "()V"}, noOpConstructor)
+	register(MethodKey{"javax/microedition/midlet/MIDlet", "notifyDestroyed", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	})
+	register(MethodKey{"javax/microedition/midlet/MIDlet", "notifyPaused", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	})
+	register(MethodKey{"javax/microedition/midlet/MIDlet", "platformRequest", "(Ljava/lang/String;)Z"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		// External URL/application launching is deliberately denied until a host
+		// permission broker exists. MIDP reports this as false, not as failure.
+		return NativeResult{Value: IntValue(0), HasValue: true}, nil
+	})
 	// MIDP UI classes are host-provided. Their Java constructors have no
 	// state to initialize in the compatibility layer, but application classes
 	// still invoke them with invokespecial during construction.
@@ -379,6 +424,13 @@ func NewCLDCNativesWithDisplay(properties map[string]string, clock Clock, displa
 	register(MethodKey{"javax/microedition/lcdui/Canvas", "setFullScreenMode", "(Z)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{}, nil
 	})
+	for _, callback := range []string{"keyPressed", "keyReleased", "keyRepeated"} {
+		register(MethodKey{"javax/microedition/lcdui/Canvas", callback, "(I)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+			// Canvas callbacks are override points. The application implementation
+			// wins during virtual dispatch; this is the MIDP default fallback.
+			return NativeResult{}, nil
+		})
+	}
 	register(MethodKey{"javax/microedition/lcdui/Canvas", "getWidth", "()I"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{Value: IntValue(int32(displayWidth)), HasValue: true}, nil
 	})
@@ -566,10 +618,10 @@ func NewCLDCNativesWithDisplay(properties map[string]string, clock Clock, displa
 		}
 		value, found := propertyCopy[key]
 		if !found {
-			// A number of legacy MIDlets call trim() on optional vendor
-			// properties without checking for null first. Empty is the useful
-			// compatibility value for an absent optional property.
-			return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString("")), HasValue: true}, nil
+			// MIDP specifies null for an absent application property. Returning an
+			// empty string changes feature-selection branches in real games (for
+			// example, it can turn a missing resource name into the JAR root).
+			return NativeResult{Value: ReferenceValue(0), HasValue: true}, nil
 		}
 		return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString(value)), HasValue: true}, nil
 	})
@@ -650,6 +702,8 @@ func registerRandomNatives(register func(MethodKey, NativeMethod)) {
 }
 
 func registerVectorNatives(register func(MethodKey, NativeMethod)) {
+	enumerationVector := FieldKey{Owner: "java/util/Enumeration", Name: "vector", Descriptor: "Ljava/util/Vector;"}
+	enumerationIndex := FieldKey{Owner: "java/util/Enumeration", Name: "index", Descriptor: "I"}
 	register(MethodKey{"java/util/Vector", "<init>", "()V"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		return NativeResult{}, machine.Heap.InitializeVector(receiver, 10)
 	})
@@ -673,6 +727,89 @@ func registerVectorNatives(register func(MethodKey, NativeMethod)) {
 		value, _ := arguments[0].Reference()
 		contains, err := machine.Heap.VectorContains(receiver, value)
 		return NativeResult{Value: IntValue(boolInt(contains)), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Vector", "indexOf", "(Ljava/lang/Object;)I"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Reference()
+		index, err := machine.Heap.VectorIndexOf(receiver, value)
+		return NativeResult{Value: IntValue(index), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Vector", "copyInto", "([Ljava/lang/Object;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		destination, _ := arguments[0].Reference()
+		if destination == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "destination is null"}
+		}
+		values, err := machine.Heap.VectorSnapshot(receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		length, err := machine.Heap.ArrayLength(destination)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if int(length) < len(values) {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "destination is too small"}
+		}
+		for index, value := range values {
+			if err := machine.Heap.ArrayStore(destination, int32(index), ReferenceValue(value)); err != nil {
+				return NativeResult{}, err
+			}
+		}
+		return NativeResult{}, nil
+	})
+	register(MethodKey{"java/util/Vector", "elements", "()Ljava/util/Enumeration;"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		enumeration, err := machine.Heap.AllocateObject("java/util/Enumeration")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if err := machine.Heap.PutField(enumeration, enumerationVector, ReferenceValue(receiver)); err != nil {
+			return NativeResult{}, err
+		}
+		if err := machine.Heap.PutField(enumeration, enumerationIndex, IntValue(0)); err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{Value: ReferenceValue(enumeration), HasValue: true}, nil
+	})
+	enumerationState := func(machine *Machine, receiver Reference) (Reference, int32, error) {
+		vectorValue, found, err := machine.Heap.GetField(receiver, enumerationVector)
+		if err != nil || !found {
+			return 0, 0, fmt.Errorf("Enumeration %d is not initialized", receiver)
+		}
+		indexValue, found, err := machine.Heap.GetField(receiver, enumerationIndex)
+		if err != nil || !found {
+			return 0, 0, fmt.Errorf("Enumeration %d has no index", receiver)
+		}
+		vector, _ := vectorValue.Reference()
+		index, _ := indexValue.Int32()
+		return vector, index, nil
+	}
+	register(MethodKey{"java/util/Enumeration", "hasMoreElements", "()Z"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		vector, index, err := enumerationState(machine, receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		size, err := machine.Heap.VectorSize(vector)
+		return NativeResult{Value: IntValue(boolInt(index < size)), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Enumeration", "nextElement", "()Ljava/lang/Object;"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		vector, index, err := enumerationState(machine, receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		size, err := machine.Heap.VectorSize(vector)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if index >= size {
+			return NativeResult{}, &JavaException{ClassName: "java/util/NoSuchElementException", Message: "Enumeration exhausted"}
+		}
+		value, err := machine.Heap.VectorElementAt(vector, index)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if err := machine.Heap.PutField(receiver, enumerationIndex, IntValue(index+1)); err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{Value: ReferenceValue(value), HasValue: true}, nil
 	})
 	register(MethodKey{"java/util/Vector", "elementAt", "(I)Ljava/lang/Object;"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		index, _ := arguments[0].Int32()
@@ -1014,8 +1151,42 @@ func registerFontNatives(register func(MethodKey, NativeMethod)) {
 	register(MethodKey{"javax/microedition/lcdui/Font", "getHeight", "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		return NativeResult{Value: IntValue(height(machine, receiver)), HasValue: true}, nil
 	})
+	register(MethodKey{"javax/microedition/lcdui/Font", "getBaselinePosition", "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{Value: IntValue(height(machine, receiver) - 3), HasValue: true}, nil
+	})
+	for name, key := range map[string]FieldKey{"getFace": faceKey, "getStyle": styleKey, "getSize": sizeKey} {
+		name, key := name, key
+		register(MethodKey{"javax/microedition/lcdui/Font", name, "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+			return NativeResult{Value: IntValue(fontMetric(machine, receiver, key)), HasValue: true}, nil
+		})
+	}
+	for name, mask := range map[string]int32{"isBold": 1, "isItalic": 2, "isUnderlined": 4} {
+		name, mask := name, mask
+		register(MethodKey{"javax/microedition/lcdui/Font", name, "()Z"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+			return NativeResult{Value: IntValue(boolInt(fontMetric(machine, receiver, styleKey)&mask != 0)), HasValue: true}, nil
+		})
+	}
+	register(MethodKey{"javax/microedition/lcdui/Font", "isPlain", "()Z"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{Value: IntValue(boolInt(fontMetric(machine, receiver, styleKey) == 0)), HasValue: true}, nil
+	})
 	register(MethodKey{"javax/microedition/lcdui/Font", "charWidth", "(C)I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		return NativeResult{Value: IntValue(characterWidth(machine, receiver)), HasValue: true}, nil
+	})
+	register(MethodKey{"javax/microedition/lcdui/Font", "charsWidth", "([CII)I"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		characters, _ := arguments[0].Reference()
+		if characters == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "characters are null"}
+		}
+		offset, _ := arguments[1].Int32()
+		length, _ := arguments[2].Int32()
+		arrayLength, err := machine.Heap.ArrayLength(characters)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if offset < 0 || length < 0 || int64(offset)+int64(length) > int64(arrayLength) {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "invalid character range"}
+		}
+		return NativeResult{Value: IntValue(length * characterWidth(machine, receiver)), HasValue: true}, nil
 	})
 	widthOfStringRange := func(machine *Machine, receiver Reference, arguments []Value, ranged bool) (NativeResult, error) {
 		stringReference, _ := arguments[0].Reference()

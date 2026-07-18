@@ -280,6 +280,23 @@ func TestCLDCNativesReturnMIDletPropertyBytes(t *testing.T) {
 	}
 }
 
+func TestCLDCNativesReturnNullForMissingMIDletProperty(t *testing.T) {
+	heap := NewHeap()
+	registry := NewCLDCNatives(nil)
+	machine := NewMachine(mapLoader{}, heap, registry)
+	receiver, _ := heap.AllocateObject("Game")
+	key := heap.AllocateString("ms-multiLang")
+	propertyNative, _ := registry.lookup(MethodKey{"javax/microedition/midlet/MIDlet", "getAppProperty", "(Ljava/lang/String;)Ljava/lang/String;"})
+	property, err := propertyNative(context.Background(), machine, receiver, []Value{ReferenceValue(key)})
+	if err != nil {
+		t.Fatalf("getAppProperty returned an error: %v", err)
+	}
+	reference, _ := property.Value.Reference()
+	if reference != 0 {
+		t.Fatalf("missing property returned reference %d, want null", reference)
+	}
+}
+
 func TestCLDCNativesRegisterMIDPBaseConstructors(t *testing.T) {
 	registry := NewCLDCNatives(nil)
 	for _, owner := range []string{

@@ -237,6 +237,31 @@ func (h *Heap) VectorContains(reference, value Reference) (bool, error) {
 	return false, nil
 }
 
+func (h *Heap) VectorIndexOf(reference, value Reference) (int32, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return -1, err
+	}
+	for index, candidate := range entry.vector {
+		if h.referencesEqualLocked(candidate, value) {
+			return int32(index), nil
+		}
+	}
+	return -1, nil
+}
+
+func (h *Heap) VectorSnapshot(reference Reference) ([]Reference, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return nil, err
+	}
+	return append([]Reference(nil), entry.vector...), nil
+}
+
 func (h *Heap) referencesEqualLocked(left, right Reference) bool {
 	if left == right {
 		return true

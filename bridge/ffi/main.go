@@ -269,22 +269,24 @@ func J2ME_Frame(id C.uint64_t, destination *C.uint8_t, capacity C.uint64_t) C.in
 func currentFrame(r *runtime) (api.Frame, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for {
-		select {
-		case frame := <-r.session.Frames():
-			r.frame = frame
-		default:
-			if len(r.frame.Pixels) != 0 {
-				return r.frame, nil
-			}
-			frame, err := r.session.Snapshot()
-			if err != nil {
-				return api.Frame{}, err
-			}
-			r.frame = frame
-			return frame, nil
-		}
+	// The session channel already contains at most the newest completed frame.
+	// Consume one item only: trying to drain until empty can starve forever when
+	// a fast game publishes concurrently with the UI poll.
+	select {
+	case frame := <-r.session.Frames():
+		r.frame = frame
+		return frame, nil
+	default:
 	}
+	if len(r.frame.Pixels) != 0 {
+		return r.frame, nil
+	}
+	frame, err := r.session.Snapshot()
+	if err != nil {
+		return api.Frame{}, err
+	}
+	r.frame = frame
+	return frame, nil
 }
 
 //export J2ME_Key
@@ -299,6 +301,30 @@ func J2ME_Key(id C.uint64_t, key C.int, pressed C.int) C.int {
 		err = r.session.PressKey(virtualKey)
 	} else {
 		err = r.session.ReleaseKey(virtualKey)
+	}
+	if err != nil {
+		setError(r, err)
+		return -1
+	}
+	return 0
+}
+
+//export J2ME_Pointer
+func J2ME_Pointer(id C.uint64_t, x, y, action C.int) C.int {
+	r, ok := getRuntime(uint64(id))
+	if !ok {
+		return -1
+	}
+	var err error
+	switch int(action) {
+	case 0:
+		err = r.session.PointerPressed(int32(x), int32(y))
+	case 1:
+		err = r.session.PointerDragged(int32(x), int32(y))
+	case 2:
+		err = r.session.PointerReleased(int32(x), int32(y))
+	default:
+		err = fmt.Errorf("unsupported pointer action %d", action)
 	}
 	if err != nil {
 		setError(r, err)

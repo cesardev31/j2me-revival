@@ -74,6 +74,16 @@ void main() {
     expect(restored.sourceSize, 1234);
   });
 
+  test('migrates cached games with an explicit display profile', () {
+    final restored = GameEntry.fromJson({
+      'path': '/games/Age of Empires [480x800].jar',
+      'name': 'Age of Empires',
+      'screenWidth': 240,
+      'screenHeight': 320,
+    });
+    expect((restored.screenWidth, restored.screenHeight), (480, 800));
+  });
+
   testWidgets('restores the saved library without selecting it again',
       (tester) async {
     final gamesDirectory = Directory('${configDirectory.path}/games')

@@ -56,10 +56,30 @@ func TestResourceNativeReturnsNullWhenMissing(t *testing.T) {
 	}
 }
 
+func TestResourceNativeReturnsNullForClasspathRoot(t *testing.T) {
+	registry := NewNativeRegistry()
+	if err := RegisterResourceNatives(registry, memoryResources{}); err != nil {
+		t.Fatal(err)
+	}
+	machine := NewMachine(mapLoader{}, NewHeap(), registry)
+	classObject := machine.Heap.AllocateClassObject("Game")
+	pathReference := machine.Heap.AllocateString("/")
+	open, _ := registry.lookup(MethodKey{"java/lang/Class", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;"})
+	result, err := open(context.Background(), machine, classObject, []Value{ReferenceValue(pathReference)})
+	if err != nil {
+		t.Fatalf("getResourceAsStream returned an error: %v", err)
+	}
+	reference, _ := result.Value.Reference()
+	if reference != 0 {
+		t.Fatalf("class-path root returned reference %d, want null", reference)
+	}
+}
+
 func TestResolveClassResource(t *testing.T) {
 	tests := map[string]string{
 		"relative.bin":  "pkg/relative.bin",
 		"/absolute.bin": "absolute.bin",
+		"/":             "",
 	}
 	for requested, want := range tests {
 		got, err := resolveClassResource("pkg/Game", requested)

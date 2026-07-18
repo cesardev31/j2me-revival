@@ -243,6 +243,18 @@ func (r *Runtime) ReleaseKey(ctx context.Context, key api.VirtualKey) error {
 	return r.withSession(ctx, "release key", func(session *bootstrap.Session) error { return session.ReleaseKey(key) })
 }
 
+func (r *Runtime) PointerPressed(ctx context.Context, x, y int32) error {
+	return r.withSession(ctx, "press pointer", func(session *bootstrap.Session) error { return session.PointerPressed(x, y) })
+}
+
+func (r *Runtime) PointerDragged(ctx context.Context, x, y int32) error {
+	return r.withSession(ctx, "drag pointer", func(session *bootstrap.Session) error { return session.PointerDragged(x, y) })
+}
+
+func (r *Runtime) PointerReleased(ctx context.Context, x, y int32) error {
+	return r.withSession(ctx, "release pointer", func(session *bootstrap.Session) error { return session.PointerReleased(x, y) })
+}
+
 func (r *Runtime) withSession(ctx context.Context, operation string, action func(*bootstrap.Session) error) error {
 	if err := ctx.Err(); err != nil {
 		return err

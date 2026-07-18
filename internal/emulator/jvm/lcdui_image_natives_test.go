@@ -3,10 +3,19 @@ package jvm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/j2me-revival/j2me-revival/internal/graphics/framebuffer"
 )
+
+func TestImageStoreNullReferenceIsCatchableJavaException(t *testing.T) {
+	_, err := NewImageStore().Get(0)
+	var exception *JavaException
+	if !errors.As(err, &exception) || exception.ClassName != "java/lang/NullPointerException" {
+		t.Fatalf("Get(0) error = %v, want NullPointerException", err)
+	}
+}
 
 func TestCreateRGBImageStoresCanonicalBitmap(t *testing.T) {
 	registry := NewNativeRegistry()

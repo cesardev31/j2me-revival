@@ -1111,7 +1111,7 @@ func hostSuperclass(name string) string {
 		return "javax/microedition/lcdui/Canvas"
 	case "javax/microedition/lcdui/Canvas":
 		return "javax/microedition/lcdui/Displayable"
-	case "javax/microedition/lcdui/Displayable", "javax/microedition/lcdui/Font", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer", "java/util/Hashtable", "java/util/Random", "java/util/Vector":
+	case "javax/microedition/lcdui/Displayable", "javax/microedition/lcdui/Font", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer", "java/lang/Short", "java/util/Hashtable", "java/util/Random", "java/util/Vector", "java/util/Enumeration":
 		return "java/lang/Object"
 	case "java/io/ByteArrayInputStream", "java/io/DataInputStream":
 		return "java/io/InputStream"
@@ -1129,7 +1129,7 @@ func hostSuperclass(name string) string {
 		return "java/lang/RuntimeException"
 	case "java/lang/StringIndexOutOfBoundsException":
 		return "java/lang/IndexOutOfBoundsException"
-	case "java/lang/NullPointerException", "java/lang/ArrayStoreException", "java/lang/IndexOutOfBoundsException", "java/lang/ArrayIndexOutOfBoundsException", "java/lang/IllegalStateException", "java/lang/NegativeArraySizeException":
+	case "java/lang/NullPointerException", "java/lang/ArrayStoreException", "java/lang/IndexOutOfBoundsException", "java/lang/ArrayIndexOutOfBoundsException", "java/lang/IllegalStateException", "java/lang/NegativeArraySizeException", "java/util/NoSuchElementException":
 		return "java/lang/RuntimeException"
 	case "java/lang/RuntimeException":
 		return "java/lang/Exception"

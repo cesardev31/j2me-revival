@@ -183,6 +183,37 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 	}); err != nil {
 		return err
 	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "drawString", "(Ljava/lang/String;III)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		textReference, _ := arguments[0].Reference()
+		if textReference == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "text is null"}
+		}
+		text, err := machine.Heap.String(textReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		x, _ := arguments[1].Int32()
+		y, _ := arguments[2].Int32()
+		anchor, _ := arguments[3].Int32()
+		drawX, drawY := int(x), int(y)
+		width := len(utf16.Encode([]rune(text))) * 6
+		if anchor&8 != 0 { // RIGHT
+			drawX -= width
+		} else if anchor&1 != 0 { // HCENTER
+			drawX -= width / 2
+		}
+		if anchor&32 != 0 || anchor&64 != 0 { // BOTTOM or BASELINE
+			drawY -= 7
+		} else if anchor&2 != 0 { // VCENTER
+			drawY -= 3
+		}
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.target.DrawText5x7(text, drawX+state.translateX, drawY+state.translateY, state.color, state.clip)
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
 	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "drawSubstring", "(Ljava/lang/String;IIIII)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		textReference, _ := arguments[0].Reference()
 		text, err := machine.Heap.String(textReference)

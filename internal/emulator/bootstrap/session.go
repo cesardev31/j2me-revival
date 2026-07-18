@@ -72,9 +72,21 @@ type Session struct {
 }
 
 type inputEvent struct {
-	key     api.VirtualKey
-	pressed bool
+	key         api.VirtualKey
+	pressed     bool
+	pointerKind pointerEventKind
+	x           int32
+	y           int32
 }
+
+type pointerEventKind uint8
+
+const (
+	pointerNone pointerEventKind = iota
+	pointerPressed
+	pointerDragged
+	pointerReleased
+)
 
 // OpenSession constructs the MIDlet and starts startApp without owning a UI.
 func OpenSession(ctx context.Context, filename string, lifecycleBudget uint64, audioSinks ...engineaudio.Sink) (*Session, error) {
@@ -400,6 +412,31 @@ func (s *Session) PressKey(key api.VirtualKey) error {
 }
 func (s *Session) ReleaseKey(key api.VirtualKey) error { return s.enqueueInput(inputEvent{key: key}) }
 
+func (s *Session) PointerPressed(x, y int32) error {
+	return s.enqueuePointer(pointerPressed, x, y)
+}
+
+func (s *Session) PointerDragged(x, y int32) error {
+	return s.enqueuePointer(pointerDragged, x, y)
+}
+
+func (s *Session) PointerReleased(x, y int32) error {
+	return s.enqueuePointer(pointerReleased, x, y)
+}
+
+func (s *Session) enqueuePointer(kind pointerEventKind, x, y int32) error {
+	width, height := s.screen.Dimensions()
+	if x < 0 || y < 0 || int(x) >= width || int(y) >= height {
+		return fmt.Errorf("pointer coordinates %d,%d are outside %dx%d", x, y, width, height)
+	}
+	select {
+	case s.inputs <- inputEvent{pointerKind: kind, x: x, y: y}:
+		return nil
+	default:
+		return fmt.Errorf("input queue is full")
+	}
+}
+
 func (s *Session) enqueueInput(input inputEvent) error {
 	if _, ok := javaKeyCode(input.key); !ok {
 		return fmt.Errorf("unsupported virtual key %d", input.key)
@@ -413,6 +450,9 @@ func (s *Session) enqueueInput(input inputEvent) error {
 }
 
 func (s *Session) dispatchInput(ctx context.Context, input inputEvent, budget uint64) error {
+	if input.pointerKind != pointerNone {
+		return s.dispatchPointer(ctx, input, budget)
+	}
 	name := "keyReleased"
 	if input.pressed {
 		name = "keyPressed"
@@ -423,6 +463,46 @@ func (s *Session) dispatchInput(ctx context.Context, input inputEvent, budget ui
 	}
 	code, _ := javaKeyCode(input.key)
 	execution, err := s.machine.Start(ctx, class, method, []jvm.Value{jvm.ReferenceValue(s.receiver), jvm.IntValue(code)})
+	if err != nil {
+		return err
+	}
+	for {
+		result, err := execution.Run(ctx, budget)
+		if err != nil {
+			return err
+		}
+		if result.Reason == jvm.StopReturned {
+			return nil
+		}
+		if result.Reason == jvm.StopSleeping {
+			timer := time.NewTimer(result.Sleep)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+func (s *Session) dispatchPointer(ctx context.Context, input inputEvent, budget uint64) error {
+	name := "pointerPressed"
+	switch input.pointerKind {
+	case pointerDragged:
+		name = "pointerDragged"
+	case pointerReleased:
+		name = "pointerReleased"
+	}
+	class, method, err := resolveApplicationMethod(ctx, s.loader, s.receiver, s.machine.Heap, name, "(II)V")
+	if err != nil {
+		// Pointer callbacks are optional in MIDP. Clicking a non-touch game must
+		// not terminate its session merely because it has no handler.
+		return nil
+	}
+	execution, err := s.machine.Start(ctx, class, method, []jvm.Value{
+		jvm.ReferenceValue(s.receiver), jvm.IntValue(input.x), jvm.IntValue(input.y),
+	})
 	if err != nil {
 		return err
 	}

@@ -77,6 +77,9 @@ func (s *ImageStore) bindSurface(reference Reference, surface *framebuffer.Buffe
 
 // Get returns the immutable bitmap associated with a Java Image.
 func (s *ImageStore) Get(reference Reference) (bitmap.Image, error) {
+	if reference == 0 {
+		return bitmap.Image{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "image is null"}
+	}
 	s.mu.RLock()
 	stored, found := s.images[reference]
 	s.mu.RUnlock()

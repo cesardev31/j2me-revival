@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -113,6 +114,22 @@ func j2me_key(raw C.uint64_t, key C.int, pressed C.int) C.int {
 			return item.runtime.PressKey(context.Background(), api.VirtualKey(key))
 		}
 		return item.runtime.ReleaseKey(context.Background(), api.VirtualKey(key))
+	})
+}
+
+//export j2me_pointer
+func j2me_pointer(raw C.uint64_t, x, y, action C.int) C.int {
+	return withInstance(raw, func(item *instance) error {
+		switch int(action) {
+		case 0:
+			return item.runtime.PointerPressed(context.Background(), int32(x), int32(y))
+		case 1:
+			return item.runtime.PointerDragged(context.Background(), int32(x), int32(y))
+		case 2:
+			return item.runtime.PointerReleased(context.Background(), int32(x), int32(y))
+		default:
+			return fmt.Errorf("unsupported pointer action %d", action)
+		}
 	})
 }
 
