@@ -55,7 +55,7 @@ internal/audio/         contratos del motor de audio
 internal/input/         teclado virtual Java ME
 internal/archive/       futuros lectores JAR y JAD
 internal/platform/      adaptadores específicos del sistema operativo
-frontend/flutter_app/   ubicación reservada para la aplicación Flutter
+frontend/flutter/       aplicación Flutter y puente visual del emulador
 docs/                   arquitectura, desarrollo y decisiones
 test/                   fixtures y pruebas de integración futuras
 ```
