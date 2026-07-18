@@ -94,6 +94,17 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		return NativeResult{}, nil
 	}
 	register(MethodKey{"java/lang/Object", "<init>", "()V"}, noOpConstructor)
+	register(MethodKey{"java/lang/Object", "equals", "(Ljava/lang/Object;)Z"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		other, _ := arguments[0].Reference()
+		result := int32(0)
+		if receiver == other {
+			result = 1
+		}
+		return NativeResult{Value: IntValue(result), HasValue: true}, nil
+	})
+	register(MethodKey{"java/lang/Object", "hashCode", "()I"}, func(_ context.Context, _ *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{Value: IntValue(int32(uint32(receiver) ^ uint32(uint64(receiver)>>32))), HasValue: true}, nil
+	})
 	register(MethodKey{"java/io/PrintStream", "println", "(Ljava/lang/String;)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{}, nil
 	})

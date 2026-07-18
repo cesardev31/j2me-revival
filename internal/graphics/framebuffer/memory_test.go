@@ -1,6 +1,9 @@
 package framebuffer
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 func TestBufferFillRectHonorsClip(t *testing.T) {
 	buffer, _ := New(3, 2)
@@ -27,5 +30,23 @@ func TestBufferFillArcRespectsSweep(t *testing.T) {
 	}
 	if pixel(7, 6) != 0 || pixel(2, 2) != 0 {
 		t.Fatal("positive sweep painted outside the upper-right quadrant")
+	}
+}
+
+func TestDrawText5x7RendersSpanishGlyphsWithoutQuestionFallback(t *testing.T) {
+	render := func(text string) []byte {
+		buffer, _ := New(5, 7)
+		buffer.DrawText5x7(text, 0, 0, 0xffffff, Rect{Width: 5, Height: 7})
+		frame, _ := buffer.Snapshot()
+		return frame.Pixels
+	}
+	fallback := render("?")
+	for _, glyph := range []string{"Á", "É", "Í", "Ó", "Ú", "Ü", "Ñ", "¿", "¡"} {
+		if pixels := render(glyph); bytes.Equal(pixels, fallback) {
+			t.Fatalf("glyph %q used the question-mark fallback", glyph)
+		}
+	}
+	if !bytes.Equal(render("ñ"), render("Ñ")) {
+		t.Fatal("lowercase ñ did not use the Ñ glyph")
 	}
 }

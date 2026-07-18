@@ -26,6 +26,33 @@ func TestMachineInvokesJavaMethod(t *testing.T) {
 	}
 }
 
+func TestMachineDispatchesInheritedObjectEquals(t *testing.T) {
+	class := &classfile.Class{
+		Name: "A", SuperName: "java/lang/Object", Pool: methodPool("A", "equals", "(Ljava/lang/Object;)Z"),
+		Methods: []classfile.Member{{
+			Name: "same", Descriptor: "(Ljava/lang/Object;)Z",
+			Code: &classfile.Code{MaxStack: 2, MaxLocals: 2, Bytecode: []byte{0x2a, 0x2b, 0xb6, 0x00, 0x06, 0xac}},
+		}},
+	}
+	heap := NewHeap()
+	receiver, _ := heap.AllocateObject("A")
+	other, _ := heap.AllocateObject("A")
+	machine := NewMachine(mapLoader{"A": class}, heap, NewCLDCNatives(nil))
+	for _, test := range []struct {
+		argument Reference
+		want     int32
+	}{{receiver, 1}, {other, 0}} {
+		result, err := machine.Execute(context.Background(), class, &class.Methods[0], []Value{ReferenceValue(receiver), ReferenceValue(test.argument)}, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := result.Value.Int32()
+		if got != test.want {
+			t.Fatalf("equals(%d) = %d, want %d", test.argument, got, test.want)
+		}
+	}
+}
+
 func TestMachineReadsAndWritesInstanceField(t *testing.T) {
 	class := &classfile.Class{Name: "A", Pool: fieldPool("A", "score", "I")}
 	method := classfile.Member{Name: "field", Descriptor: "()I", Code: &classfile.Code{MaxStack: 2, MaxLocals: 1, Bytecode: []byte{
