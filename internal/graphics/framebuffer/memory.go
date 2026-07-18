@@ -197,6 +197,41 @@ func (b *Buffer) FillArc(x, y, width, height, startAngle, arcAngle int, color ui
 	b.mu.Unlock()
 }
 
+// FillPolygon fills convex or concave polygons using the even-odd rule.
+func (b *Buffer) FillPolygon(xPoints, yPoints []int, color uint32, clip Rect) {
+	if len(xPoints) < 3 || len(xPoints) != len(yPoints) {
+		return
+	}
+	minX, maxX, minY, maxY := xPoints[0], xPoints[0], yPoints[0], yPoints[0]
+	for index := 1; index < len(xPoints); index++ {
+		minX, maxX = min(minX, xPoints[index]), max(maxX, xPoints[index])
+		minY, maxY = min(minY, yPoints[index]), max(maxY, yPoints[index])
+	}
+	area := intersect(Rect{minX, minY, maxX - minX + 1, maxY - minY + 1}, clip, Rect{0, 0, b.width, b.height})
+	b.mu.Lock()
+	for y := area.Y; y < area.Y+area.Height; y++ {
+		for x := area.X; x < area.X+area.Width; x++ {
+			inside := false
+			previous := len(xPoints) - 1
+			for current := range xPoints {
+				y1, y2 := yPoints[current], yPoints[previous]
+				if (y1 > y) != (y2 > y) {
+					intersectionX := float64(xPoints[previous]-xPoints[current])*float64(y-y1)/float64(y2-y1) + float64(xPoints[current])
+					if float64(x) < intersectionX {
+						inside = !inside
+					}
+				}
+				previous = current
+			}
+			if inside {
+				b.paintPixel(x, y, color, clip)
+			}
+		}
+	}
+	b.sequence++
+	b.mu.Unlock()
+}
+
 func (b *Buffer) paintPixel(x, y int, color uint32, clip Rect) {
 	if x < clip.X || y < clip.Y || x >= clip.X+clip.Width || y >= clip.Y+clip.Height {
 		return

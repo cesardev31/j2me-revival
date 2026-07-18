@@ -244,7 +244,7 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 	}); err != nil {
 		return err
 	}
-	if err := register(MethodKey{"javax/microedition/media/Controllable", "getControl", "(Ljava/lang/String;)Ljavax/microedition/media/Control;"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	getControl := func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		nameReference, _ := arguments[0].Reference()
 		name, err := machine.Heap.String(nameReference)
 		if err != nil {
@@ -261,8 +261,11 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 		media.controls[control] = receiver
 		media.mu.Unlock()
 		return NativeResult{Value: ReferenceValue(control), HasValue: true}, nil
-	}); err != nil {
-		return err
+	}
+	for _, owner := range []string{"javax/microedition/media/Controllable", "javax/microedition/media/Player"} {
+		if err := register(MethodKey{owner, "getControl", "(Ljava/lang/String;)Ljavax/microedition/media/Control;"}, getControl); err != nil {
+			return err
+		}
 	}
 	return register(MethodKey{"javax/microedition/media/control/VolumeControl", "setLevel", "(I)I"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		level, _ := arguments[0].Int32()

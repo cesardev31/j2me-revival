@@ -289,7 +289,11 @@ func (s *Session) RunSlice(ctx context.Context, budget uint64) (jvm.MachineResul
 
 // Run keeps yielding cooperatively until completion, cancellation, or error.
 func (s *Session) Run(ctx context.Context, sliceBudget uint64) error {
-	executions := []*jvm.Execution{s.execution}
+	type scheduledExecution struct {
+		execution *jvm.Execution
+		wakeAt    time.Time
+	}
+	executions := []scheduledExecution{{execution: s.execution}}
 	for {
 		select {
 		case input := <-s.inputs:
@@ -307,21 +311,59 @@ func (s *Session) Run(ctx context.Context, sliceBudget uint64) error {
 			if err != nil {
 				return err
 			}
-			executions = append(executions, execution)
+			executions = append(executions, scheduledExecution{execution: execution})
 		}
 		if len(executions) == 0 {
 			return nil
 		}
-		execution := executions[0]
-		result, err := execution.Run(ctx, sliceBudget)
+		now := time.Now()
+		ready := -1
+		var earliest time.Time
+		for index, scheduled := range executions {
+			if scheduled.wakeAt.IsZero() || !now.Before(scheduled.wakeAt) {
+				ready = index
+				break
+			}
+			if earliest.IsZero() || scheduled.wakeAt.Before(earliest) {
+				earliest = scheduled.wakeAt
+			}
+		}
+		if ready < 0 {
+			timer := time.NewTimer(time.Until(earliest))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case input := <-s.inputs:
+				timer.Stop()
+				if err := s.dispatchInput(ctx, input, sliceBudget); err != nil {
+					return err
+				}
+			case <-timer.C:
+			}
+			continue
+		}
+		if ready != 0 {
+			executions[0], executions[ready] = executions[ready], executions[0]
+		}
+		scheduled := executions[0]
+		result, err := scheduled.execution.Run(ctx, sliceBudget)
 		if err != nil {
 			return err
 		}
 		if result.Reason == jvm.StopReturned {
 			executions = executions[1:]
-		} else if len(executions) > 1 {
+		} else {
+			if result.Reason == jvm.StopSleeping {
+				scheduled.wakeAt = time.Now().Add(result.Sleep)
+			} else {
+				scheduled.wakeAt = time.Time{}
+			}
+			executions[0] = scheduled
+		}
+		if result.Reason != jvm.StopReturned && len(executions) > 1 {
 			copy(executions, executions[1:])
-			executions[len(executions)-1] = execution
+			executions[len(executions)-1] = scheduled
 		}
 		runtime.Gosched()
 	}
@@ -384,6 +426,15 @@ func (s *Session) dispatchInput(ctx context.Context, input inputEvent, budget ui
 		}
 		if result.Reason == jvm.StopReturned {
 			return nil
+		}
+		if result.Reason == jvm.StopSleeping {
+			timer := time.NewTimer(result.Sleep)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 }

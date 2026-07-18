@@ -113,7 +113,12 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		if milliseconds < 0 {
 			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "negative wait duration"}
 		}
-		return NativeResult{}, clock.Sleep(ctx, time.Duration(milliseconds)*time.Millisecond)
+		return NativeResult{}, &SleepRequest{Duration: time.Duration(milliseconds) * time.Millisecond}
+	})
+	register(MethodKey{"java/lang/Object", "wait", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		// A truly indefinite monitor wait requires preemptible Java threads. In
+		// the cooperative scheduler this acts as a yield point.
+		return NativeResult{}, nil
 	})
 	register(MethodKey{"java/lang/Object", "notify", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{}, nil
@@ -240,6 +245,35 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		}
 		return NativeResult{Value: IntValue(int32(parsed)), HasValue: true}, nil
 	})
+	allocateInteger := func(machine *Machine, value int32) (NativeResult, error) {
+		reference, err := machine.Heap.AllocateObject("java/lang/Integer")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if err := machine.Heap.PutField(reference, integerValue, IntValue(value)); err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{Value: ReferenceValue(reference), HasValue: true}, nil
+	}
+	register(MethodKey{"java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Int32()
+		return allocateInteger(machine, value)
+	})
+	register(MethodKey{"java/lang/Integer", "valueOf", "(Ljava/lang/String;)Ljava/lang/Integer;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		reference, _ := arguments[0].Reference()
+		if reference == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NumberFormatException", Message: "null"}
+		}
+		text, err := machine.Heap.String(reference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		parsed, err := strconv.ParseInt(text, 10, 32)
+		if err != nil {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NumberFormatException", Message: text}
+		}
+		return allocateInteger(machine, int32(parsed))
+	})
 	threadTarget := FieldKey{Owner: "java/lang/Thread", Name: "target", Descriptor: "Ljava/lang/Runnable;"}
 	register(MethodKey{"java/lang/Thread", "<init>", "(Ljava/lang/Runnable;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		return NativeResult{}, machine.Heap.PutField(receiver, threadTarget, arguments[0])
@@ -276,7 +310,7 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		if milliseconds < 0 {
 			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "negative sleep duration"}
 		}
-		return NativeResult{}, clock.Sleep(ctx, time.Duration(milliseconds)*time.Millisecond)
+		return NativeResult{}, &SleepRequest{Duration: time.Duration(milliseconds) * time.Millisecond}
 	})
 	register(MethodKey{"javax/microedition/midlet/MIDlet", "<init>", "()V"}, noOpConstructor)
 	// MIDP UI classes are host-provided. Their Java constructors have no

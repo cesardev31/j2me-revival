@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/j2me-revival/j2me-revival/internal/emulator/classfile"
 )
@@ -223,6 +224,59 @@ func TestHashtableMatchesDistinctIntegerKeysByValue(t *testing.T) {
 	got, _ := result.Value.Reference()
 	if got != value {
 		t.Fatalf("Hashtable.get returned %d; want %d", got, value)
+	}
+}
+
+func TestIntegerValueOfStringCreatesBoxedInteger(t *testing.T) {
+	heap := NewHeap()
+	registry := NewCLDCNatives(nil)
+	machine := NewMachine(nil, heap, registry)
+	valueOf, found := registry.lookup(MethodKey{"java/lang/Integer", "valueOf", "(Ljava/lang/String;)Ljava/lang/Integer;"})
+	if !found {
+		t.Fatal("Integer.valueOf(String) was not registered")
+	}
+	text := heap.AllocateString("42")
+	result, err := valueOf(context.Background(), machine, 0, []Value{ReferenceValue(text)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference, _ := result.Value.Reference()
+	value, found, err := heap.GetField(reference, FieldKey{Owner: "java/lang/Integer", Name: "value", Descriptor: "I"})
+	if err != nil || !found {
+		t.Fatalf("boxed value missing: found=%v err=%v", found, err)
+	}
+	integer, _ := value.Int32()
+	if integer != 42 {
+		t.Fatalf("boxed value = %d, want 42", integer)
+	}
+}
+
+func TestMachineYieldsSleepingExecutionWithoutBlocking(t *testing.T) {
+	method := &classfile.Member{
+		Name:       "run",
+		Descriptor: "()V",
+		Code: &classfile.Code{MaxStack: 2, Bytecode: []byte{
+			0x0a,             // lconst_1
+			0xb8, 0x00, 0x06, // invokestatic Thread.sleep:(J)V
+			0xb1, // return
+		}},
+	}
+	class := &classfile.Class{Name: "Sleeper", Pool: methodPool("java/lang/Thread", "sleep", "(J)V"), Methods: []classfile.Member{*method}}
+	machine := NewMachine(mapLoader{"Sleeper": class}, NewHeap(), NewCLDCNatives(nil))
+	execution, err := machine.Start(context.Background(), class, &class.Methods[0], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := execution.Run(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Reason != StopSleeping || first.Sleep != time.Millisecond {
+		t.Fatalf("first run = reason %v sleep %s", first.Reason, first.Sleep)
+	}
+	second, err := execution.Run(context.Background(), 10)
+	if err != nil || second.Reason != StopReturned {
+		t.Fatalf("resume = reason %v err %v", second.Reason, err)
 	}
 }
 

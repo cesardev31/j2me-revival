@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/j2me-revival/j2me-revival/internal/emulator/bytecode"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/classfile"
@@ -21,13 +23,21 @@ type Machine struct {
 
 	interpreter *Interpreter
 	decodedMu   sync.RWMutex
-	decoded     map[*classfile.Code]map[uint32]bytecode.Instruction
+	decoded     map[*classfile.Code][]cachedInstruction
 	staticsMu   sync.RWMutex
 	statics     map[FieldKey]Value
 	initMu      sync.Mutex
 	initialized map[string]classInitialization
 	runnableMu  sync.Mutex
 	runnables   []Reference
+	resolveMu   sync.RWMutex
+	resolved    map[MethodKey]resolvedMethod
+}
+
+type resolvedMethod struct {
+	class  *classfile.Class
+	method *classfile.Member
+	found  bool
 }
 
 // EnqueueRunnable schedules a Java Runnable for the future cooperative scheduler.
@@ -75,6 +85,7 @@ type MachineResult struct {
 	Reason       StopReason
 	Instructions uint64
 	Depth        int
+	Sleep        time.Duration
 	Value        Value
 	HasValue     bool
 }
@@ -113,6 +124,12 @@ type JavaException struct {
 	Message   string
 }
 
+// SleepRequest yields one Java execution without blocking the other
+// cooperatively scheduled Runnables in the same MIDlet.
+type SleepRequest struct{ Duration time.Duration }
+
+func (e *SleepRequest) Error() string { return fmt.Sprintf("sleep for %s", e.Duration) }
+
 func (e *JavaException) Error() string {
 	return fmt.Sprintf("%s: %s", e.ClassName, e.Message)
 }
@@ -128,7 +145,7 @@ func NewMachine(loader classloader.Loader, heap *Heap, natives *NativeRegistry) 
 	if natives == nil {
 		natives = NewNativeRegistry()
 	}
-	return &Machine{Loader: loader, Heap: heap, Natives: natives, interpreter: NewInterpreter(), decoded: make(map[*classfile.Code]map[uint32]bytecode.Instruction), statics: make(map[FieldKey]Value), initialized: make(map[string]classInitialization)}
+	return &Machine{Loader: loader, Heap: heap, Natives: natives, interpreter: NewInterpreter(), decoded: make(map[*classfile.Code][]cachedInstruction), statics: make(map[FieldKey]Value), initialized: make(map[string]classInitialization), resolved: make(map[MethodKey]resolvedMethod)}
 }
 
 // Start creates a resumable method execution.
@@ -140,6 +157,7 @@ func (m *Machine) Start(ctx context.Context, class *classfile.Class, method *cla
 	if err != nil {
 		return nil, err
 	}
+	initial.decoded = m.instructionCache(method.Code)
 	frames := []*Frame{initial}
 	if method.Name != "<clinit>" {
 		if _, err := m.ensureInitialized(ctx, class.Name, &frames); err != nil {
@@ -186,6 +204,10 @@ func (e *Execution) Run(ctx context.Context, budget uint64) (MachineResult, erro
 		}
 		if isRuntimeOpcode(instruction.Opcode) {
 			if err := m.executeRuntime(ctx, &frames, frame, instruction); err != nil {
+				var sleep *SleepRequest
+				if errors.As(err, &sleep) {
+					return MachineResult{Reason: StopSleeping, Instructions: executed + 1, Depth: len(frames), Sleep: sleep.Duration}, nil
+				}
 				if handled, dispatchErr := m.handleJavaException(ctx, frame, err); dispatchErr != nil {
 					return MachineResult{Instructions: executed, Depth: len(frames)}, dispatchErr
 				} else if handled {
@@ -223,27 +245,37 @@ func (e *Execution) Run(ctx context.Context, budget uint64) (MachineResult, erro
 }
 
 func (m *Machine) decodeInstruction(frame *Frame) (bytecode.Instruction, error) {
-	code := frame.Method.Code
-	m.decodedMu.RLock()
-	byOffset := m.decoded[code]
-	instruction, found := byOffset[frame.pc]
-	m.decodedMu.RUnlock()
-	if found {
-		return instruction, nil
+	if frame.pc >= uint32(len(frame.decoded)) {
+		return bytecode.Instruction{}, fmt.Errorf("program counter %d outside bytecode", frame.pc)
 	}
-	instruction, err := (bytecode.StandardDecoder{}).Decode(code.Bytecode, frame.pc)
+	cached := &frame.decoded[frame.pc]
+	if cached.valid {
+		return cached.instruction, nil
+	}
+	instruction, err := (bytecode.StandardDecoder{}).Decode(frame.Method.Code.Bytecode, frame.pc)
 	if err != nil {
 		return bytecode.Instruction{}, err
 	}
-	m.decodedMu.Lock()
-	byOffset = m.decoded[code]
-	if byOffset == nil {
-		byOffset = make(map[uint32]bytecode.Instruction)
-		m.decoded[code] = byOffset
-	}
-	byOffset[frame.pc] = instruction
-	m.decodedMu.Unlock()
+	cached.instruction = instruction
+	cached.valid = true
 	return instruction, nil
+}
+
+func (m *Machine) instructionCache(code *classfile.Code) []cachedInstruction {
+	m.decodedMu.RLock()
+	cache := m.decoded[code]
+	m.decodedMu.RUnlock()
+	if cache != nil {
+		return cache
+	}
+	m.decodedMu.Lock()
+	defer m.decodedMu.Unlock()
+	cache = m.decoded[code]
+	if cache == nil {
+		cache = make([]cachedInstruction, len(code.Bytecode))
+		m.decoded[code] = cache
+	}
+	return cache
 }
 
 func (m *Machine) handleJavaException(ctx context.Context, frame *Frame, failure error) (bool, error) {
@@ -269,6 +301,9 @@ func (m *Machine) handleJavaException(ctx context.Context, frame *Frame, failure
 		}
 		if !matches {
 			continue
+		}
+		if os.Getenv("J2ME_REVIVAL_TRACE_EXCEPTIONS") != "" {
+			fmt.Fprintf(os.Stderr, "j2me caught exception: %s.%s pc=%d: %s\n", frame.Class.Name, frame.Method.Name, frame.pc, exception)
 		}
 		reference, err := m.Heap.AllocateObject(exception.ClassName)
 		if err != nil {
@@ -705,14 +740,23 @@ func (m *Machine) executeField(ctx context.Context, frames *[]*Frame, frame *Fra
 }
 
 func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *Frame, instruction bytecode.Instruction, index uint16) error {
-	reference, err := caller.Class.Pool.MemberReference(index)
-	if err != nil || reference.Tag == classfile.ConstantFieldRef {
-		return fmt.Errorf("invalid method reference %d", index)
+	site := &caller.decoded[caller.pc].invocation
+	reference, descriptor := site.reference, site.descriptor
+	if !site.valid {
+		var err error
+		reference, err = caller.Class.Pool.MemberReference(index)
+		if err != nil || reference.Tag == classfile.ConstantFieldRef {
+			return fmt.Errorf("invalid method reference %d", index)
+		}
+		descriptor, err = ParseMethodDescriptor(reference.Descriptor)
+		if err != nil {
+			return err
+		}
+		site.reference = reference
+		site.descriptor = descriptor
+		site.valid = true
 	}
-	descriptor, err := ParseMethodDescriptor(reference.Descriptor)
-	if err != nil {
-		return err
-	}
+	var err error
 	if instruction.Opcode == 0xb8 {
 		if scheduled, err := m.ensureInitialized(ctx, reference.ClassName, frames); err != nil {
 			return err
@@ -748,6 +792,10 @@ func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *F
 		if native, ok := m.Natives.lookup(key); ok {
 			result, err := native(ctx, m, receiver, arguments)
 			if err != nil {
+				var sleep *SleepRequest
+				if errors.As(err, &sleep) {
+					caller.pc += instruction.Size()
+				}
 				return err
 			}
 			if err := validateNativeResult(descriptor.Return, result); err != nil {
@@ -787,6 +835,10 @@ func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *F
 		}
 		result, nativeErr := native(ctx, m, receiver, arguments)
 		if nativeErr != nil {
+			var sleep *SleepRequest
+			if errors.As(nativeErr, &sleep) {
+				caller.pc += instruction.Size()
+			}
 			return nativeErr
 		}
 		if nativeErr := validateNativeResult(descriptor.Return, result); nativeErr != nil {
@@ -808,6 +860,7 @@ func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *F
 	if err != nil {
 		return err
 	}
+	callee.decoded = m.instructionCache(method.Code)
 	caller.pc += instruction.Size()
 	*frames = append(*frames, callee)
 	return nil
@@ -852,6 +905,16 @@ func validateNativeResult(returnType JVMType, result NativeResult) error {
 }
 
 func (m *Machine) resolveMethod(ctx context.Context, className, name, descriptor string) (*classfile.Class, *classfile.Member, error) {
+	key := MethodKey{ClassName: className, Name: name, Descriptor: descriptor}
+	m.resolveMu.RLock()
+	resolved, cached := m.resolved[key]
+	m.resolveMu.RUnlock()
+	if cached {
+		if resolved.found {
+			return resolved.class, resolved.method, nil
+		}
+		return nil, nil, &MissingMethodError{ClassName: className, Name: name, Descriptor: descriptor}
+	}
 	for current := className; current != ""; {
 		if isHostClass(current) {
 			break
@@ -861,6 +924,9 @@ func (m *Machine) resolveMethod(ctx context.Context, className, name, descriptor
 			return nil, nil, err
 		}
 		if method, found := class.FindMethod(name, descriptor); found {
+			m.resolveMu.Lock()
+			m.resolved[key] = resolvedMethod{class: class, method: method, found: true}
+			m.resolveMu.Unlock()
 			return class, method, nil
 		}
 		current = class.SuperName
@@ -868,6 +934,9 @@ func (m *Machine) resolveMethod(ctx context.Context, className, name, descriptor
 			break
 		}
 	}
+	m.resolveMu.Lock()
+	m.resolved[key] = resolvedMethod{}
+	m.resolveMu.Unlock()
 	return nil, nil, &MissingMethodError{ClassName: className, Name: name, Descriptor: descriptor}
 }
 
@@ -912,6 +981,7 @@ func (m *Machine) ensureInitialized(ctx context.Context, className string, frame
 		if err != nil {
 			return false, err
 		}
+		frame.decoded = m.instructionCache(method.Code)
 		frame.initializesClass = class.Name
 		*frames = append(*frames, frame)
 	}

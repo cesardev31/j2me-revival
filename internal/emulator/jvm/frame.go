@@ -3,8 +3,21 @@ package jvm
 import (
 	"fmt"
 
+	"github.com/j2me-revival/j2me-revival/internal/emulator/bytecode"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/classfile"
 )
+
+type cachedInstruction struct {
+	instruction bytecode.Instruction
+	valid       bool
+	invocation  cachedInvocation
+}
+
+type cachedInvocation struct {
+	reference  classfile.MemberReference
+	descriptor MethodDescriptor
+	valid      bool
+}
 
 // Frame owns one method invocation's locals, operand stack, and program counter.
 type Frame struct {
@@ -19,6 +32,7 @@ type Frame struct {
 	result           Value
 	hasResult        bool
 	initializesClass string
+	decoded          []cachedInstruction
 }
 
 // NewFrame creates a checked frame and places arguments in consecutive locals.

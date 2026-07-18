@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"unicode/utf16"
 
 	"github.com/j2me-revival/j2me-revival/api"
 	"github.com/j2me-revival/j2me-revival/internal/graphics/bitmap"
@@ -182,6 +183,41 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 	}); err != nil {
 		return err
 	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "drawSubstring", "(Ljava/lang/String;IIIII)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		textReference, _ := arguments[0].Reference()
+		text, err := machine.Heap.String(textReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		offset, _ := arguments[1].Int32()
+		length, _ := arguments[2].Int32()
+		x, _ := arguments[3].Int32()
+		y, _ := arguments[4].Int32()
+		anchor, _ := arguments[5].Int32()
+		units := utf16.Encode([]rune(text))
+		if offset < 0 || length < 0 || int64(offset)+int64(length) > int64(len(units)) {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/StringIndexOutOfBoundsException", Message: "invalid drawSubstring range"}
+		}
+		drawn := string(utf16.Decode(units[offset : offset+length]))
+		width := int(length) * 6
+		drawX, drawY := int(x), int(y)
+		if anchor&8 != 0 { // RIGHT
+			drawX -= width
+		} else if anchor&1 != 0 { // HCENTER
+			drawX -= width / 2
+		}
+		if anchor&32 != 0 || anchor&64 != 0 { // BOTTOM or BASELINE
+			drawY -= 7
+		} else if anchor&2 != 0 { // VCENTER
+			drawY -= 3
+		}
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.target.DrawText5x7(drawn, drawX+state.translateX, drawY+state.translateY, state.color, state.clip)
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
 	if err := register(MethodKey{"com/nokia/mid/ui/DirectUtils", "getDirectGraphics", "(Ljavax/microedition/lcdui/Graphics;)Lcom/nokia/mid/ui/DirectGraphics;"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
 		reference, err := arguments[0].Reference()
 		return NativeResult{Value: ReferenceValue(reference), HasValue: err == nil}, err
@@ -192,6 +228,38 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 		color, _ := arguments[0].Int32()
 		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
 			state.color = uint32(color) & 0xffffff
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"com/nokia/mid/ui/DirectGraphics", "fillPolygon", "([II[IIII)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		xArray, _ := arguments[0].Reference()
+		xOffset, _ := arguments[1].Int32()
+		yArray, _ := arguments[2].Reference()
+		yOffset, _ := arguments[3].Int32()
+		points, _ := arguments[4].Int32()
+		color, _ := arguments[5].Int32()
+		if points < 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "negative polygon point count"}
+		}
+		xPoints, yPoints := make([]int, points), make([]int, points)
+		for index := int32(0); index < points; index++ {
+			xValue, xComponent, xErr := machine.Heap.ArrayLoad(xArray, xOffset+index)
+			yValue, yComponent, yErr := machine.Heap.ArrayLoad(yArray, yOffset+index)
+			if xErr != nil || yErr != nil || xComponent != "I" || yComponent != "I" {
+				return NativeResult{}, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "polygon coordinates outside int[]"}
+			}
+			x, _ := xValue.Int32()
+			y, _ := yValue.Int32()
+			xPoints[index], yPoints[index] = int(x), int(y)
+		}
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			for index := range xPoints {
+				xPoints[index] += state.translateX
+				yPoints[index] += state.translateY
+			}
+			state.target.FillPolygon(xPoints, yPoints, uint32(color)&0xffffff, state.clip)
 			return nil
 		})
 	}); err != nil {

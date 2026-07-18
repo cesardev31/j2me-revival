@@ -14,6 +14,7 @@ type StopReason uint8
 const (
 	StopBudgetExhausted StopReason = iota + 1
 	StopReturned
+	StopSleeping
 )
 
 // ExecutionResult describes a bounded interpreter slice.

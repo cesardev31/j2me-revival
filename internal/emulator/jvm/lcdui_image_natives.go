@@ -195,6 +195,39 @@ func RegisterLCDUIImageNatives(registry *NativeRegistry, images *ImageStore) err
 			return err
 		}
 	}
+	if err := registry.Register(MethodKey{"javax/microedition/lcdui/Image", "getRGB", "([IIIIIII)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		destination, _ := arguments[0].Reference()
+		offset, _ := arguments[1].Int32()
+		scanLength, _ := arguments[2].Int32()
+		x, _ := arguments[3].Int32()
+		y, _ := arguments[4].Int32()
+		width, _ := arguments[5].Int32()
+		height, _ := arguments[6].Int32()
+		image, err := images.Get(receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if x < 0 || y < 0 || width < 0 || height < 0 || int64(x)+int64(width) > int64(image.Width()) || int64(y)+int64(height) > int64(image.Height()) {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "getRGB region outside image"}
+		}
+		pixels := image.Pixels()
+		for row := int32(0); row < height; row++ {
+			for column := int32(0); column < width; column++ {
+				destinationIndex := offset + row*scanLength + column
+				if destinationIndex < 0 {
+					return NativeResult{}, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "getRGB destination outside int[]"}
+				}
+				sourceOffset := ((int(y+row)*image.Width() + int(x+column)) * 4)
+				packed := int32(uint32(pixels[sourceOffset+3])<<24 | uint32(pixels[sourceOffset])<<16 | uint32(pixels[sourceOffset+1])<<8 | uint32(pixels[sourceOffset+2]))
+				if err := machine.Heap.ArrayStore(destination, destinationIndex, IntValue(packed)); err != nil {
+					return NativeResult{}, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "getRGB destination outside int[]"}
+				}
+			}
+		}
+		return NativeResult{}, nil
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
