@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 
@@ -19,6 +20,8 @@ type Machine struct {
 	Natives *NativeRegistry
 
 	interpreter *Interpreter
+	decodedMu   sync.RWMutex
+	decoded     map[*classfile.Code]map[uint32]bytecode.Instruction
 	staticsMu   sync.RWMutex
 	statics     map[FieldKey]Value
 	initMu      sync.Mutex
@@ -85,6 +88,16 @@ type Execution struct {
 	result   MachineResult
 }
 
+// CurrentLocation reports the suspended top frame for diagnostics after a
+// bounded run or cancellation.
+func (e *Execution) CurrentLocation() (className, methodName string, pc uint32, ok bool) {
+	if e == nil || len(e.frames) == 0 {
+		return "", "", 0, false
+	}
+	frame := e.frames[len(e.frames)-1]
+	return frame.Class.Name, frame.Method.Name, frame.pc, true
+}
+
 // MissingMethodError is a linkage boundary that can be satisfied by either an
 // application class or a registered host implementation.
 type MissingMethodError struct {
@@ -115,7 +128,7 @@ func NewMachine(loader classloader.Loader, heap *Heap, natives *NativeRegistry) 
 	if natives == nil {
 		natives = NewNativeRegistry()
 	}
-	return &Machine{Loader: loader, Heap: heap, Natives: natives, interpreter: NewInterpreter(), statics: make(map[FieldKey]Value), initialized: make(map[string]classInitialization)}
+	return &Machine{Loader: loader, Heap: heap, Natives: natives, interpreter: NewInterpreter(), decoded: make(map[*classfile.Code]map[uint32]bytecode.Instruction), statics: make(map[FieldKey]Value), initialized: make(map[string]classInitialization)}
 }
 
 // Start creates a resumable method execution.
@@ -161,11 +174,13 @@ func (e *Execution) Run(ctx context.Context, budget uint64) (MachineResult, erro
 	frames := e.frames
 	defer func() { e.frames = frames }()
 	for executed := uint64(0); executed < budget; executed++ {
-		if err := ctx.Err(); err != nil {
-			return MachineResult{Instructions: executed, Depth: len(frames)}, err
+		if executed&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return MachineResult{Instructions: executed, Depth: len(frames)}, err
+			}
 		}
 		frame := frames[len(frames)-1]
-		instruction, err := bytecode.StandardDecoder{}.Decode(frame.Method.Code.Bytecode, frame.pc)
+		instruction, err := m.decodeInstruction(frame)
 		if err != nil {
 			return MachineResult{Instructions: executed, Depth: len(frames)}, err
 		}
@@ -179,7 +194,7 @@ func (e *Execution) Run(ctx context.Context, budget uint64) (MachineResult, erro
 				return MachineResult{Instructions: executed, Depth: len(frames)}, fmt.Errorf("execute %s.%s pc=%d %s: %w", frame.Class.Name, frame.Method.Name, frame.pc, instruction.Mnemonic, err)
 			}
 		} else {
-			if _, err := m.interpreter.Execute(ctx, frame, 1); err != nil {
+			if err := m.interpreter.stepDecoded(frame, instruction); err != nil {
 				return MachineResult{Instructions: executed, Depth: len(frames)}, err
 			}
 		}
@@ -205,6 +220,30 @@ func (e *Execution) Run(ctx context.Context, budget uint64) (MachineResult, erro
 		}
 	}
 	return MachineResult{Reason: StopBudgetExhausted, Instructions: budget, Depth: len(frames)}, nil
+}
+
+func (m *Machine) decodeInstruction(frame *Frame) (bytecode.Instruction, error) {
+	code := frame.Method.Code
+	m.decodedMu.RLock()
+	byOffset := m.decoded[code]
+	instruction, found := byOffset[frame.pc]
+	m.decodedMu.RUnlock()
+	if found {
+		return instruction, nil
+	}
+	instruction, err := (bytecode.StandardDecoder{}).Decode(code.Bytecode, frame.pc)
+	if err != nil {
+		return bytecode.Instruction{}, err
+	}
+	m.decodedMu.Lock()
+	byOffset = m.decoded[code]
+	if byOffset == nil {
+		byOffset = make(map[uint32]bytecode.Instruction)
+		m.decoded[code] = byOffset
+	}
+	byOffset[frame.pc] = instruction
+	m.decodedMu.Unlock()
+	return instruction, nil
 }
 
 func (m *Machine) handleJavaException(ctx context.Context, frame *Frame, failure error) (bool, error) {
@@ -286,7 +325,7 @@ func (m *Machine) executeRuntime(ctx context.Context, frames *[]*Frame, frame *F
 		return m.executeField(ctx, frames, frame, instruction, index)
 	case 0xb6, 0xb7, 0xb8, 0xb9:
 		return m.executeInvoke(ctx, frames, frame, instruction, index)
-	case 0xbc, 0xbd, 0xbe, 0x2e, 0x2f, 0x32, 0x33, 0x34, 0x35, 0x4f, 0x50, 0x53, 0x54, 0x55, 0x56:
+	case 0xbc, 0xbd, 0xbe, 0x2e, 0x2f, 0x30, 0x32, 0x33, 0x34, 0x35, 0x4f, 0x50, 0x51, 0x53, 0x54, 0x55, 0x56:
 		return m.executeArray(frame, instruction, index)
 	case 0xc0, 0xc1:
 		return m.executeTypeCheck(ctx, frame, instruction, index)
@@ -483,7 +522,7 @@ func (m *Machine) executeArray(frame *Frame, instruction bytecode.Instruction, i
 			return lengthErr
 		}
 		err = frame.push(IntValue(length))
-	case 0x2e, 0x2f, 0x32, 0x33, 0x34, 0x35:
+	case 0x2e, 0x2f, 0x30, 0x32, 0x33, 0x34, 0x35:
 		arrayIndex, popErr := popInt(frame)
 		if popErr != nil {
 			return popErr
@@ -500,7 +539,7 @@ func (m *Machine) executeArray(frame *Frame, instruction bytecode.Instruction, i
 			return fmt.Errorf("%s cannot load from %s array", instruction.Mnemonic, component)
 		}
 		err = frame.push(value)
-	case 0x4f, 0x50, 0x53, 0x54, 0x55, 0x56:
+	case 0x4f, 0x50, 0x51, 0x53, 0x54, 0x55, 0x56:
 		kind := arrayOpcodeKind(instruction.Opcode)
 		value, popErr := popKind(frame, kind)
 		if popErr != nil {
@@ -530,7 +569,7 @@ func (m *Machine) executeArray(frame *Frame, instruction bytecode.Instruction, i
 }
 
 func primitiveArrayComponent(arrayType byte) (string, bool) {
-	components := map[byte]string{4: "Z", 5: "C", 8: "B", 9: "S", 10: "I", 11: "J"}
+	components := map[byte]string{4: "Z", 5: "C", 6: "F", 8: "B", 9: "S", 10: "I", 11: "J"}
 	component, ok := components[arrayType]
 	return component, ok
 }
@@ -538,6 +577,9 @@ func primitiveArrayComponent(arrayType byte) (string, bool) {
 func arrayOpcodeKind(opcode byte) ValueKind {
 	if opcode == 0x2f || opcode == 0x50 {
 		return ValueLong
+	}
+	if opcode == 0x30 || opcode == 0x51 {
+		return ValueFloat
 	}
 	if opcode == 0x32 || opcode == 0x53 {
 		return ValueReference
@@ -551,6 +593,8 @@ func arrayOpcodeMatches(opcode byte, component string) bool {
 		return component == "I"
 	case 0x2f, 0x50:
 		return component == "J"
+	case 0x30, 0x51:
+		return component == "F"
 	case 0x32, 0x53:
 		return strings.HasPrefix(component, "L") || strings.HasPrefix(component, "[")
 	case 0x33, 0x54:
@@ -580,6 +624,11 @@ func (m *Machine) loadConstant(pool classfile.ConstantPool, index uint16, opcode
 			return Value{}, fmt.Errorf("long constant requires ldc2_w")
 		}
 		return LongValue(int64(constant.Bits)), nil
+	case classfile.ConstantFloat:
+		if opcode == 0x14 {
+			return Value{}, fmt.Errorf("ldc2_w cannot load float")
+		}
+		return FloatValue(math.Float32frombits(uint32(constant.Bits))), nil
 	case classfile.ConstantString:
 		text, ok := pool.UTF8(constant.First)
 		if !ok {
@@ -695,21 +744,23 @@ func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *F
 	}
 
 	key := MethodKey{ClassName: reference.ClassName, Name: reference.Name, Descriptor: reference.Descriptor}
-	if native, ok := m.Natives.lookup(key); ok {
-		result, err := native(ctx, m, receiver, arguments)
-		if err != nil {
-			return err
-		}
-		if err := validateNativeResult(descriptor.Return, result); err != nil {
-			return fmt.Errorf("native %s.%s%s: %w", key.ClassName, key.Name, key.Descriptor, err)
-		}
-		if result.HasValue {
-			if err := caller.push(result.Value); err != nil {
+	if instruction.Opcode != 0xb6 && instruction.Opcode != 0xb9 {
+		if native, ok := m.Natives.lookup(key); ok {
+			result, err := native(ctx, m, receiver, arguments)
+			if err != nil {
 				return err
 			}
+			if err := validateNativeResult(descriptor.Return, result); err != nil {
+				return fmt.Errorf("native %s.%s%s: %w", key.ClassName, key.Name, key.Descriptor, err)
+			}
+			if result.HasValue {
+				if err := caller.push(result.Value); err != nil {
+					return err
+				}
+			}
+			caller.pc += instruction.Size()
+			return nil
 		}
-		caller.pc += instruction.Size()
-		return nil
 	}
 
 	startClass := reference.ClassName
@@ -729,7 +780,10 @@ func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *F
 			return nativeErr
 		}
 		if !found {
-			return err
+			native, found = m.Natives.lookup(key)
+			if !found {
+				return err
+			}
 		}
 		result, nativeErr := native(ctx, m, receiver, arguments)
 		if nativeErr != nil {
@@ -890,6 +944,8 @@ func defaultValue(kind ValueKind) Value {
 		return IntValue(0)
 	case ValueLong:
 		return LongValue(0)
+	case ValueFloat:
+		return FloatValue(0)
 	case ValueReference:
 		return ReferenceValue(0)
 	default:
@@ -917,11 +973,13 @@ func hostSuperclass(name string) string {
 		return "javax/microedition/lcdui/Canvas"
 	case "javax/microedition/lcdui/Canvas":
 		return "javax/microedition/lcdui/Displayable"
-	case "javax/microedition/lcdui/Displayable", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer", "java/util/Hashtable", "java/util/Random", "java/util/Vector":
+	case "javax/microedition/lcdui/Displayable", "javax/microedition/lcdui/Font", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer", "java/util/Hashtable", "java/util/Random", "java/util/Vector":
 		return "java/lang/Object"
 	case "java/io/ByteArrayInputStream", "java/io/DataInputStream":
 		return "java/io/InputStream"
-	case "java/io/InputStream", "java/io/PrintStream":
+	case "java/io/ByteArrayOutputStream", "java/io/DataOutputStream":
+		return "java/io/OutputStream"
+	case "java/io/InputStream", "java/io/OutputStream", "java/io/PrintStream":
 		return "java/lang/Object"
 	case "com/nokia/mid/ui/DeviceControl", "com/nokia/mid/ui/DirectGraphics", "com/nokia/mid/ui/DirectUtils":
 		return "java/lang/Object"
@@ -939,6 +997,8 @@ func hostSuperclass(name string) string {
 		return "java/lang/Exception"
 	case "java/lang/Exception":
 		return "java/lang/Throwable"
+	case "java/lang/InterruptedException":
+		return "java/lang/Exception"
 	case "java/io/UnsupportedEncodingException", "java/io/EOFException", "java/io/UTFDataFormatException":
 		return "java/io/IOException"
 	case "java/io/IOException":

@@ -2,6 +2,7 @@ package framebuffer
 
 import (
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/j2me-revival/j2me-revival/api"
@@ -139,6 +140,56 @@ func (b *Buffer) FillTriangle(x1, y1, x2, y2, x3, y3 int, color uint32, clip Rec
 			a, c, d := edge(x1, y1, x2, y2, x, y), edge(x2, y2, x3, y3, x, y), edge(x3, y3, x1, y1, x, y)
 			if (orientation >= 0 && a >= 0 && c >= 0 && d >= 0) || (orientation < 0 && a <= 0 && c <= 0 && d <= 0) {
 				b.paintPixel(x, y, color, clip)
+			}
+		}
+	}
+	b.sequence++
+	b.mu.Unlock()
+}
+
+// FillArc paints an elliptical pie sector. Angles follow MIDP: zero points
+// right, positive values sweep counter-clockwise, and negative values clockwise.
+func (b *Buffer) FillArc(x, y, width, height, startAngle, arcAngle int, color uint32, clip Rect) {
+	if width <= 0 || height <= 0 || arcAngle == 0 {
+		return
+	}
+	area := intersect(Rect{x, y, width, height}, clip, Rect{0, 0, b.width, b.height})
+	if area.Width <= 0 || area.Height <= 0 {
+		return
+	}
+	centerX := float64(x) + float64(width)/2
+	centerY := float64(y) + float64(height)/2
+	radiusX := float64(width) / 2
+	radiusY := float64(height) / 2
+	full := arcAngle >= 360 || arcAngle <= -360
+	normalize := func(angle float64) float64 {
+		angle = math.Mod(angle, 360)
+		if angle < 0 {
+			angle += 360
+		}
+		return angle
+	}
+	insideSweep := func(angle float64) bool {
+		if full {
+			return true
+		}
+		if arcAngle > 0 {
+			return normalize(angle-float64(startAngle)) <= float64(arcAngle)
+		}
+		return normalize(float64(startAngle)-angle) <= float64(-arcAngle)
+	}
+
+	b.mu.Lock()
+	for py := area.Y; py < area.Y+area.Height; py++ {
+		for px := area.X; px < area.X+area.Width; px++ {
+			dx := (float64(px) + 0.5 - centerX) / radiusX
+			dy := (float64(py) + 0.5 - centerY) / radiusY
+			if dx*dx+dy*dy > 1 {
+				continue
+			}
+			angle := math.Atan2(-dy, dx) * 180 / math.Pi
+			if insideSweep(angle) {
+				b.paintPixel(px, py, color, clip)
 			}
 		}
 	}

@@ -33,10 +33,12 @@ type heapEntry struct {
 	elements         []Value
 	stream           []byte
 	streamPosition   int
+	streamMark       int
 	streamClosed     bool
 	hashtable        map[hashtableKey]Reference
 	randomSource     *rand.Rand
 	vector           []Reference
+	byteOutput       []byte
 }
 
 type hashtableKey struct {
@@ -127,6 +129,41 @@ func (h *Heap) InitializeVector(reference Reference, capacity int32) error {
 	return nil
 }
 
+func (h *Heap) InitializeByteOutput(reference Reference, capacity int32) error {
+	if reference == 0 || capacity < 0 {
+		return fmt.Errorf("invalid ByteArrayOutputStream capacity")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return fmt.Errorf("unknown reference %d", reference)
+	}
+	entry.byteOutput = make([]byte, 0, capacity)
+	return nil
+}
+
+func (h *Heap) WriteByteOutput(reference Reference, data []byte) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.byteOutput == nil {
+		return fmt.Errorf("reference %d is not an initialized ByteArrayOutputStream", reference)
+	}
+	entry.byteOutput = append(entry.byteOutput, data...)
+	return nil
+}
+
+func (h *Heap) ByteOutput(reference Reference) ([]byte, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.byteOutput == nil {
+		return nil, fmt.Errorf("reference %d is not an initialized ByteArrayOutputStream", reference)
+	}
+	return append([]byte(nil), entry.byteOutput...), nil
+}
+
 func (h *Heap) vectorEntryLocked(reference Reference) (*heapEntry, error) {
 	entry := h.entries[reference]
 	if entry == nil || entry.vector == nil {
@@ -167,6 +204,60 @@ func (h *Heap) VectorAdd(reference, value Reference) (bool, error) {
 	}
 	entry.vector = append(entry.vector, value)
 	return true, nil
+}
+
+func (h *Heap) VectorInsert(reference, value Reference, index int32) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return err
+	}
+	if index < 0 || int(index) > len(entry.vector) {
+		return &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "Vector insert index out of bounds"}
+	}
+	entry.vector = append(entry.vector, 0)
+	copy(entry.vector[index+1:], entry.vector[index:len(entry.vector)-1])
+	entry.vector[index] = value
+	return nil
+}
+
+func (h *Heap) VectorContains(reference, value Reference) (bool, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return false, err
+	}
+	for _, candidate := range entry.vector {
+		if h.referencesEqualLocked(candidate, value) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (h *Heap) referencesEqualLocked(left, right Reference) bool {
+	if left == right {
+		return true
+	}
+	if left == 0 || right == 0 {
+		return false
+	}
+	leftEntry, rightEntry := h.entries[left], h.entries[right]
+	if leftEntry == nil || rightEntry == nil || leftEntry.className != rightEntry.className {
+		return false
+	}
+	if leftEntry.kind == heapString && rightEntry.kind == heapString {
+		return leftEntry.text == rightEntry.text
+	}
+	if leftEntry.className == "java/lang/Integer" {
+		key := FieldKey{Owner: "java/lang/Integer", Name: "value", Descriptor: "I"}
+		leftValue, leftFound := leftEntry.fields[key]
+		rightValue, rightFound := rightEntry.fields[key]
+		return leftFound && rightFound && leftValue.raw == rightValue.raw
+	}
+	return false
 }
 
 func (h *Heap) VectorSetElementAt(reference, value Reference, index int32) error {
@@ -338,6 +429,7 @@ func (h *Heap) InitializeInputStream(reference Reference, data []byte) error {
 	entry.kind = heapInputStream
 	entry.stream = append([]byte(nil), data...)
 	entry.streamPosition = 0
+	entry.streamMark = 0
 	entry.streamClosed = false
 	return nil
 }
@@ -465,6 +557,34 @@ func (h *Heap) ReadInputStream(reference Reference, destination []byte) (int, bo
 	count := copy(destination, entry.stream[entry.streamPosition:])
 	entry.streamPosition += count
 	return count, false, nil
+}
+
+func (h *Heap) MarkInputStream(reference Reference) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapInputStream || entry.streamClosed {
+		return fmt.Errorf("reference %d is not an open InputStream", reference)
+	}
+	entry.streamMark = entry.streamPosition
+	return nil
+}
+
+func (h *Heap) ResetInputStream(reference Reference) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapInputStream || entry.streamClosed {
+		return fmt.Errorf("reference %d is not an open InputStream", reference)
+	}
+	entry.streamPosition = entry.streamMark
+	return nil
 }
 
 func (h *Heap) SkipInputStream(reference Reference, amount int64) (int64, error) {

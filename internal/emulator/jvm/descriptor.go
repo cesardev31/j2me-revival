@@ -112,6 +112,8 @@ func valueKindForType(valueType JVMType) (ValueKind, error) {
 		return ValueInt, nil
 	case TypeLong:
 		return ValueLong, nil
+	case TypeFloat:
+		return ValueFloat, nil
 	case TypeReference:
 		return ValueReference, nil
 	default:

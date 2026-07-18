@@ -16,6 +16,7 @@ type FramePublisher interface{ Publish(api.Frame) }
 type graphicsContext struct {
 	target     *framebuffer.Buffer
 	color      uint32
+	font       Reference
 	clip       framebuffer.Rect
 	translateX int
 	translateY int
@@ -82,6 +83,11 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 		return fmt.Errorf("LCDUI graphics dependencies are required")
 	}
 	register := func(key MethodKey, method NativeMethod) error { return registry.Register(key, method) }
+	if err := register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "setFullScreenMode", "(Z)V"}, func(_ context.Context, _ *Machine, _ Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	}); err != nil {
+		return err
+	}
 	repaint := func(ctx context.Context, machine *Machine, receiver Reference) (NativeResult, error) {
 		graphicsReference, err := graphics.forCanvas(machine.Heap, receiver, screen)
 		if err != nil {
@@ -164,6 +170,15 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "setColor", "(I)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		color, _ := arguments[0].Int32()
 		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error { state.color = uint32(color) & 0xffffff; return nil })
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "setFont", "(Ljavax/microedition/lcdui/Font;)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		font, _ := arguments[0].Reference()
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.font = font
+			return nil
+		})
 	}); err != nil {
 		return err
 	}
@@ -333,6 +348,19 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 		}
 		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
 			state.target.FillTriangle(values[0]+state.translateX, values[1]+state.translateY, values[2]+state.translateX, values[3]+state.translateY, values[4]+state.translateX, values[5]+state.translateY, state.color, state.clip)
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "fillArc", "(IIIIII)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		values := [6]int{}
+		for index := range values {
+			value, _ := arguments[index].Int32()
+			values[index] = int(value)
+		}
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.target.FillArc(values[0]+state.translateX, values[1]+state.translateY, values[2], values[3], values[4], values[5], state.color, state.clip)
 			return nil
 		})
 	}); err != nil {

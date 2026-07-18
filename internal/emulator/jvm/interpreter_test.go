@@ -68,6 +68,20 @@ func TestInterpreterExecutesWideLocalsAndIncrement(t *testing.T) {
 	assertIntResult(t, frame, 301)
 }
 
+func TestInterpreterExecutesCooperativeMonitors(t *testing.T) {
+	// The cooperative JVM has no concurrent Java execution, so entering and
+	// exiting a non-null monitor only consumes the corresponding references.
+	code := []byte{0x2a, 0xc2, 0x2a, 0xc3, 0x04, 0xac}
+	frame := newTestFrame(t, code, 1, 1)
+	if err := frame.storeLocal(0, ReferenceValue(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewInterpreter().Execute(context.Background(), frame, 20); err != nil {
+		t.Fatalf("Execute returned an error: %v", err)
+	}
+	assertIntResult(t, frame, 1)
+}
+
 func TestInterpreterHandlesLongCategoryTwoValues(t *testing.T) {
 	frame := newTestFrame(t, []byte{0x0a, 0x0a, 0x61, 0xad}, 4, 0)
 	_, err := NewInterpreter().Execute(context.Background(), frame, 10)
@@ -82,6 +96,15 @@ func TestInterpreterHandlesLongCategoryTwoValues(t *testing.T) {
 	if err != nil || got != 2 {
 		t.Fatalf("return = %d, %v; want 2", got, err)
 	}
+}
+
+func TestInterpreterExecutesFloatArithmetic(t *testing.T) {
+	// 2.0f * 2.0f -> int 4
+	frame := newTestFrame(t, []byte{0x0d, 0x0d, 0x6a, 0x8b, 0xac}, 2, 0)
+	if _, err := NewInterpreter().Execute(context.Background(), frame, 10); err != nil {
+		t.Fatalf("Execute returned an error: %v", err)
+	}
+	assertIntResult(t, frame, 4)
 }
 
 func TestInterpreterExecutesDupXInstructions(t *testing.T) {

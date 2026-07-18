@@ -72,6 +72,14 @@ func (i *Interpreter) step(frame *Frame) error {
 	if err != nil {
 		return fmt.Errorf("decode %s.%s pc=%d: %w", frame.Class.Name, frame.Method.Name, frame.pc, err)
 	}
+	return i.stepDecoded(frame, instruction)
+}
+
+// stepDecoded executes an instruction already decoded by Machine.Run. Keeping
+// this entry point avoids decoding every non-runtime opcode twice.
+func (i *Interpreter) stepDecoded(frame *Frame, instruction bytecode.Instruction) error {
+	code := frame.Method.Code.Bytecode
+	var err error
 	nextPC := frame.pc + instruction.Size()
 	fail := func(err error) error {
 		return fmt.Errorf("execute %s.%s pc=%d %s: %w", frame.Class.Name, frame.Method.Name, frame.pc, instruction.Mnemonic, err)
@@ -85,24 +93,30 @@ func (i *Interpreter) step(frame *Frame) error {
 		err = frame.push(IntValue(int32(opcode) - 3))
 	case opcode == 0x09 || opcode == 0x0a:
 		err = frame.push(LongValue(int64(opcode - 0x09)))
+	case opcode >= 0x0b && opcode <= 0x0d:
+		err = frame.push(FloatValue(float32(opcode - 0x0b)))
 	case opcode == 0x10:
 		err = frame.push(IntValue(int32(int8(instruction.Operands[0]))))
 	case opcode == 0x11:
 		err = frame.push(IntValue(int32(readInt16(instruction.Operands))))
-	case opcode == 0x15 || opcode == 0x16 || opcode == 0x19:
+	case opcode == 0x15 || opcode == 0x16 || opcode == 0x17 || opcode == 0x19:
 		err = load(frame, uint16(instruction.Operands[0]), loadKind(opcode))
 	case opcode >= 0x1a && opcode <= 0x1d:
 		err = load(frame, uint16(opcode-0x1a), ValueInt)
 	case opcode >= 0x1e && opcode <= 0x21:
 		err = load(frame, uint16(opcode-0x1e), ValueLong)
+	case opcode >= 0x22 && opcode <= 0x25:
+		err = load(frame, uint16(opcode-0x22), ValueFloat)
 	case opcode >= 0x2a && opcode <= 0x2d:
 		err = load(frame, uint16(opcode-0x2a), ValueReference)
-	case opcode == 0x36 || opcode == 0x37 || opcode == 0x3a:
+	case opcode == 0x36 || opcode == 0x37 || opcode == 0x38 || opcode == 0x3a:
 		err = store(frame, uint16(instruction.Operands[0]), storeKind(opcode))
 	case opcode >= 0x3b && opcode <= 0x3e:
 		err = store(frame, uint16(opcode-0x3b), ValueInt)
 	case opcode >= 0x3f && opcode <= 0x42:
 		err = store(frame, uint16(opcode-0x3f), ValueLong)
+	case opcode >= 0x43 && opcode <= 0x46:
+		err = store(frame, uint16(opcode-0x43), ValueFloat)
 	case opcode >= 0x4b && opcode <= 0x4e:
 		err = store(frame, uint16(opcode-0x4b), ValueReference)
 	case opcode == 0x57:
@@ -121,10 +135,14 @@ func (i *Interpreter) step(frame *Frame) error {
 		err = integerBinary(frame, opcode)
 	case opcode == 0x61 || opcode == 0x65 || opcode == 0x69 || opcode == 0x6d || opcode == 0x71 || opcode == 0x7f || opcode == 0x81 || opcode == 0x83:
 		err = longBinary(frame, opcode)
+	case opcode == 0x62 || opcode == 0x66 || opcode == 0x6a || opcode == 0x6e || opcode == 0x72:
+		err = floatBinary(frame, opcode)
 	case opcode == 0x74:
 		err = integerUnary(frame, func(value int32) int32 { return -value })
 	case opcode == 0x75:
 		err = longUnary(frame, func(value int64) int64 { return -value })
+	case opcode == 0x76:
+		err = floatUnary(frame, func(value float32) float32 { return -value })
 	case opcode == 0x78 || opcode == 0x7a || opcode == 0x7c:
 		err = integerShift(frame, opcode)
 	case opcode == 0x79 || opcode == 0x7b || opcode == 0x7d:
@@ -133,12 +151,22 @@ func (i *Interpreter) step(frame *Frame) error {
 		err = incrementLocal(frame, uint16(instruction.Operands[0]), int32(int8(instruction.Operands[1])))
 	case opcode == 0x85:
 		err = convertIntToLong(frame)
+	case opcode == 0x86:
+		err = convertIntToFloat(frame)
 	case opcode == 0x88:
 		err = convertLongToInt(frame)
+	case opcode == 0x89:
+		err = convertLongToFloat(frame)
+	case opcode == 0x8b:
+		err = convertFloatToInt(frame)
+	case opcode == 0x8c:
+		err = convertFloatToLong(frame)
 	case opcode == 0x91 || opcode == 0x92 || opcode == 0x93:
 		err = narrowInt(frame, opcode)
 	case opcode == 0x94:
 		err = compareLong(frame)
+	case opcode == 0x95 || opcode == 0x96:
+		err = compareFloat(frame, opcode)
 	case opcode >= 0x99 && opcode <= 0x9e:
 		var branch bool
 		branch, err = unaryIntegerCondition(frame, opcode)
@@ -167,6 +195,8 @@ func (i *Interpreter) step(frame *Frame) error {
 		err = returnValue(frame, ValueInt)
 	case opcode == 0xad:
 		err = returnValue(frame, ValueLong)
+	case opcode == 0xae:
+		err = returnValue(frame, ValueFloat)
 	case opcode == 0xb0:
 		err = returnValue(frame, ValueReference)
 	case opcode == 0xb1:
@@ -179,6 +209,12 @@ func (i *Interpreter) step(frame *Frame) error {
 		}
 	case opcode == 0xc4:
 		err = executeWide(frame, instruction)
+	case opcode == 0xc2 || opcode == 0xc3:
+		var monitor Reference
+		monitor, err = popReference(frame)
+		if err == nil && monitor == 0 {
+			err = &JavaException{ClassName: "java/lang/NullPointerException", Message: "null monitor"}
+		}
 	default:
 		return &UnsupportedOpcodeError{Owner: frame.Class.Name, Method: frame.Method.Name, PC: frame.pc, Opcode: instruction.Opcode, Mnemonic: instruction.Mnemonic}
 	}
@@ -201,9 +237,9 @@ func executeWide(frame *Frame, instruction bytecode.Instruction) error {
 	modified := instruction.Operands[0]
 	index := uint16(instruction.Operands[1])<<8 | uint16(instruction.Operands[2])
 	switch modified {
-	case 0x15, 0x16, 0x19:
+	case 0x15, 0x16, 0x17, 0x19:
 		return load(frame, index, loadKind(modified))
-	case 0x36, 0x37, 0x3a:
+	case 0x36, 0x37, 0x38, 0x3a:
 		return store(frame, index, storeKind(modified))
 	case 0x84:
 		if len(instruction.Operands) != 5 {
@@ -238,6 +274,8 @@ func loadKind(opcode byte) ValueKind {
 		return ValueInt
 	case 0x16:
 		return ValueLong
+	case 0x17:
+		return ValueFloat
 	case 0x19:
 		return ValueReference
 	default:
@@ -251,6 +289,8 @@ func storeKind(opcode byte) ValueKind {
 		return ValueInt
 	case 0x37:
 		return ValueLong
+	case 0x38:
+		return ValueFloat
 	case 0x3a:
 		return ValueReference
 	default:
@@ -459,6 +499,31 @@ func longBinary(frame *Frame, opcode byte) error {
 	return frame.push(LongValue(result))
 }
 
+func floatBinary(frame *Frame, opcode byte) error {
+	right, err := popFloat(frame)
+	if err != nil {
+		return err
+	}
+	left, err := popFloat(frame)
+	if err != nil {
+		return err
+	}
+	var result float32
+	switch opcode {
+	case 0x62:
+		result = left + right
+	case 0x66:
+		result = left - right
+	case 0x6a:
+		result = left * right
+	case 0x6e:
+		result = left / right
+	case 0x72:
+		result = float32(math.Mod(float64(left), float64(right)))
+	}
+	return frame.push(FloatValue(result))
+}
+
 func integerUnary(frame *Frame, operation func(int32) int32) error {
 	value, err := popInt(frame)
 	if err != nil {
@@ -473,6 +538,14 @@ func longUnary(frame *Frame, operation func(int64) int64) error {
 		return err
 	}
 	return frame.push(LongValue(operation(value)))
+}
+
+func floatUnary(frame *Frame, operation func(float32) float32) error {
+	value, err := popFloat(frame)
+	if err != nil {
+		return err
+	}
+	return frame.push(FloatValue(operation(value)))
 }
 
 func integerShift(frame *Frame, opcode byte) error {
@@ -543,6 +616,58 @@ func convertLongToInt(frame *Frame) error {
 	return frame.push(IntValue(int32(value)))
 }
 
+func convertIntToFloat(frame *Frame) error {
+	value, err := popInt(frame)
+	if err != nil {
+		return err
+	}
+	return frame.push(FloatValue(float32(value)))
+}
+
+func convertLongToFloat(frame *Frame) error {
+	value, err := popLong(frame)
+	if err != nil {
+		return err
+	}
+	return frame.push(FloatValue(float32(value)))
+}
+
+func convertFloatToInt(frame *Frame) error {
+	value, err := popFloat(frame)
+	if err != nil {
+		return err
+	}
+	result := int32(0)
+	switch {
+	case math.IsNaN(float64(value)):
+	case float64(value) >= float64(math.MaxInt32):
+		result = math.MaxInt32
+	case float64(value) <= float64(math.MinInt32):
+		result = math.MinInt32
+	default:
+		result = int32(value)
+	}
+	return frame.push(IntValue(result))
+}
+
+func convertFloatToLong(frame *Frame) error {
+	value, err := popFloat(frame)
+	if err != nil {
+		return err
+	}
+	result := int64(0)
+	switch {
+	case math.IsNaN(float64(value)):
+	case float64(value) >= float64(math.MaxInt64):
+		result = math.MaxInt64
+	case float64(value) <= float64(math.MinInt64):
+		result = math.MinInt64
+	default:
+		result = int64(value)
+	}
+	return frame.push(LongValue(result))
+}
+
 func narrowInt(frame *Frame, opcode byte) error {
 	value, err := popInt(frame)
 	if err != nil {
@@ -570,6 +695,30 @@ func compareLong(frame *Frame) error {
 	}
 	result := int32(0)
 	if left < right {
+		result = -1
+	} else if left > right {
+		result = 1
+	}
+	return frame.push(IntValue(result))
+}
+
+func compareFloat(frame *Frame, opcode byte) error {
+	right, err := popFloat(frame)
+	if err != nil {
+		return err
+	}
+	left, err := popFloat(frame)
+	if err != nil {
+		return err
+	}
+	result := int32(0)
+	if math.IsNaN(float64(left)) || math.IsNaN(float64(right)) {
+		if opcode == 0x95 {
+			result = -1
+		} else {
+			result = 1
+		}
+	} else if left < right {
 		result = -1
 	} else if left > right {
 		result = 1
@@ -721,6 +870,14 @@ func popInt(frame *Frame) (int32, error) {
 func popLong(frame *Frame) (int64, error) {
 	value, err := popKind(frame, ValueLong)
 	return value.raw, err
+}
+
+func popFloat(frame *Frame) (float32, error) {
+	value, err := popKind(frame, ValueFloat)
+	if err != nil {
+		return 0, err
+	}
+	return value.Float32()
 }
 
 func popReference(frame *Frame) (Reference, error) {

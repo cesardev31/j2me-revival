@@ -289,6 +289,7 @@ func (s *Session) RunSlice(ctx context.Context, budget uint64) (jvm.MachineResul
 
 // Run keeps yielding cooperatively until completion, cancellation, or error.
 func (s *Session) Run(ctx context.Context, sliceBudget uint64) error {
+	executions := []*jvm.Execution{s.execution}
 	for {
 		select {
 		case input := <-s.inputs:
@@ -297,15 +298,52 @@ func (s *Session) Run(ctx context.Context, sliceBudget uint64) error {
 			}
 		default:
 		}
-		result, err := s.RunSlice(ctx, sliceBudget)
+		for {
+			runnable, ok := s.machine.DequeueRunnable()
+			if !ok {
+				break
+			}
+			execution, err := s.startRunnableExecution(ctx, runnable)
+			if err != nil {
+				return err
+			}
+			executions = append(executions, execution)
+		}
+		if len(executions) == 0 {
+			return nil
+		}
+		execution := executions[0]
+		result, err := execution.Run(ctx, sliceBudget)
 		if err != nil {
 			return err
 		}
 		if result.Reason == jvm.StopReturned {
-			return nil
+			executions = executions[1:]
+		} else if len(executions) > 1 {
+			copy(executions, executions[1:])
+			executions[len(executions)-1] = execution
 		}
 		runtime.Gosched()
 	}
+}
+
+func (s *Session) startRunnableExecution(ctx context.Context, runnable jvm.Reference) (*jvm.Execution, error) {
+	className, err := s.machine.Heap.ClassName(runnable)
+	if err != nil {
+		return nil, err
+	}
+	class, err := s.loader.Load(ctx, className)
+	if err != nil {
+		return nil, err
+	}
+	owner, method, found, err := findInheritedMethod(ctx, s.loader, class, "run", "()V")
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("scheduled %s has no run()V", className)
+	}
+	return s.machine.Start(ctx, owner, method, []jvm.Value{jvm.ReferenceValue(runnable)})
 }
 
 func (s *Session) PressKey(key api.VirtualKey) error {

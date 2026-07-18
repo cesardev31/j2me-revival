@@ -108,6 +108,19 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		}
 		return NativeResult{Value: ReferenceValue(machine.Heap.AllocateClassObject(className)), HasValue: true}, nil
 	})
+	register(MethodKey{"java/lang/Object", "wait", "(J)V"}, func(ctx context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		milliseconds, _ := arguments[0].Int64()
+		if milliseconds < 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "negative wait duration"}
+		}
+		return NativeResult{}, clock.Sleep(ctx, time.Duration(milliseconds)*time.Millisecond)
+	})
+	register(MethodKey{"java/lang/Object", "notify", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	})
+	register(MethodKey{"java/lang/Object", "notifyAll", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	})
 	registerStringBufferNatives(register)
 	registerHashtableNatives(register)
 	registerRandomNatives(register)
@@ -184,6 +197,7 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		return NativeResult{}, machine.Heap.InitializeString(receiver, text)
 	})
 	registerStringNatives(register)
+	registerFontNatives(register)
 	integerValue := FieldKey{Owner: "java/lang/Integer", Name: "value", Descriptor: "I"}
 	register(MethodKey{"java/lang/Integer", "<init>", "(I)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		return NativeResult{}, machine.Heap.PutField(receiver, integerValue, arguments[0])
@@ -519,6 +533,15 @@ func registerVectorNatives(register func(MethodKey, NativeMethod)) {
 		size, err := machine.Heap.VectorSize(receiver)
 		return NativeResult{Value: IntValue(size), HasValue: true}, err
 	})
+	register(MethodKey{"java/util/Vector", "isEmpty", "()Z"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		size, err := machine.Heap.VectorSize(receiver)
+		return NativeResult{Value: IntValue(boolInt(size == 0)), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Vector", "contains", "(Ljava/lang/Object;)Z"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Reference()
+		contains, err := machine.Heap.VectorContains(receiver, value)
+		return NativeResult{Value: IntValue(boolInt(contains)), HasValue: true}, err
+	})
 	register(MethodKey{"java/util/Vector", "elementAt", "(I)Ljava/lang/Object;"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		index, _ := arguments[0].Int32()
 		value, err := machine.Heap.VectorElementAt(receiver, index)
@@ -540,6 +563,11 @@ func registerVectorNatives(register func(MethodKey, NativeMethod)) {
 		value, _ := arguments[0].Reference()
 		_, err := machine.Heap.VectorAdd(receiver, value)
 		return NativeResult{}, err
+	})
+	register(MethodKey{"java/util/Vector", "insertElementAt", "(Ljava/lang/Object;I)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Reference()
+		index, _ := arguments[1].Int32()
+		return NativeResult{}, machine.Heap.VectorInsert(receiver, value, index)
 	})
 	register(MethodKey{"java/util/Vector", "removeElementAt", "(I)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		index, _ := arguments[0].Int32()
@@ -712,6 +740,19 @@ func registerStringNatives(register func(MethodKey, NativeMethod)) {
 		value := utf16.Decode(encoded[start:end])
 		return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString(string(value))), HasValue: true}, nil
 	})
+	register(MethodKey{"java/lang/String", "substring", "(I)Ljava/lang/String;"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		text, err := machine.Heap.String(receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		start, _ := arguments[0].Int32()
+		encoded := units(text)
+		if start < 0 || int(start) > len(encoded) {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/StringIndexOutOfBoundsException", Message: "invalid substring start"}
+		}
+		value := utf16.Decode(encoded[start:])
+		return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString(string(value))), HasValue: true}, nil
+	})
 	register(MethodKey{"java/lang/String", "endsWith", "(Ljava/lang/String;)Z"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		text, err := machine.Heap.String(receiver)
 		if err != nil {
@@ -786,6 +827,89 @@ func boolInt(value bool) int32 {
 	return 0
 }
 
+func registerFontNatives(register func(MethodKey, NativeMethod)) {
+	faceKey := FieldKey{Owner: "javax/microedition/lcdui/Font", Name: "face", Descriptor: "I"}
+	styleKey := FieldKey{Owner: "javax/microedition/lcdui/Font", Name: "style", Descriptor: "I"}
+	sizeKey := FieldKey{Owner: "javax/microedition/lcdui/Font", Name: "size", Descriptor: "I"}
+	create := func(machine *Machine, face, style, size int32) (Reference, error) {
+		font, err := machine.Heap.AllocateObject("javax/microedition/lcdui/Font")
+		if err != nil {
+			return 0, err
+		}
+		for key, value := range map[FieldKey]int32{faceKey: face, styleKey: style, sizeKey: size} {
+			if err := machine.Heap.PutField(font, key, IntValue(value)); err != nil {
+				return 0, err
+			}
+		}
+		return font, nil
+	}
+	register(MethodKey{"javax/microedition/lcdui/Font", "getFont", "(III)Ljavax/microedition/lcdui/Font;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		face, _ := arguments[0].Int32()
+		style, _ := arguments[1].Int32()
+		size, _ := arguments[2].Int32()
+		font, err := create(machine, face, style, size)
+		return NativeResult{Value: ReferenceValue(font), HasValue: err == nil}, err
+	})
+	register(MethodKey{"javax/microedition/lcdui/Font", "getDefaultFont", "()Ljavax/microedition/lcdui/Font;"}, func(_ context.Context, machine *Machine, _ Reference, _ []Value) (NativeResult, error) {
+		font, err := create(machine, 0, 0, 0)
+		return NativeResult{Value: ReferenceValue(font), HasValue: err == nil}, err
+	})
+	fontMetric := func(machine *Machine, receiver Reference, key FieldKey) int32 {
+		value, found, err := machine.Heap.GetField(receiver, key)
+		if err != nil || !found {
+			return 0
+		}
+		result, _ := value.Int32()
+		return result
+	}
+	height := func(machine *Machine, receiver Reference) int32 {
+		switch fontMetric(machine, receiver, sizeKey) {
+		case 8: // SIZE_SMALL
+			return 11
+		case 16: // SIZE_LARGE
+			return 18
+		default: // SIZE_MEDIUM
+			return 14
+		}
+	}
+	characterWidth := func(machine *Machine, receiver Reference) int32 {
+		width := (height(machine, receiver) + 1) / 2
+		if fontMetric(machine, receiver, styleKey)&1 != 0 { // STYLE_BOLD
+			width++
+		}
+		return width
+	}
+	register(MethodKey{"javax/microedition/lcdui/Font", "getHeight", "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{Value: IntValue(height(machine, receiver)), HasValue: true}, nil
+	})
+	register(MethodKey{"javax/microedition/lcdui/Font", "charWidth", "(C)I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{Value: IntValue(characterWidth(machine, receiver)), HasValue: true}, nil
+	})
+	widthOfStringRange := func(machine *Machine, receiver Reference, arguments []Value, ranged bool) (NativeResult, error) {
+		stringReference, _ := arguments[0].Reference()
+		text, err := machine.Heap.String(stringReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		units := utf16.Encode([]rune(text))
+		start, length := int32(0), int32(len(units))
+		if ranged {
+			start, _ = arguments[1].Int32()
+			length, _ = arguments[2].Int32()
+		}
+		if start < 0 || length < 0 || int64(start)+int64(length) > int64(len(units)) {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/StringIndexOutOfBoundsException", Message: "invalid font String range"}
+		}
+		return NativeResult{Value: IntValue(length * characterWidth(machine, receiver)), HasValue: true}, nil
+	}
+	register(MethodKey{"javax/microedition/lcdui/Font", "stringWidth", "(Ljava/lang/String;)I"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		return widthOfStringRange(machine, receiver, arguments, false)
+	})
+	register(MethodKey{"javax/microedition/lcdui/Font", "substringWidth", "(Ljava/lang/String;II)I"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		return widthOfStringRange(machine, receiver, arguments, true)
+	})
+}
+
 func registerStringBufferNatives(register func(MethodKey, NativeMethod)) {
 	contentKey := FieldKey{Owner: "java/lang/StringBuffer", Name: "content", Descriptor: "Ljava/lang/String;"}
 	get := func(machine *Machine, receiver Reference) (string, error) {
@@ -857,6 +981,13 @@ func registerStringBufferNatives(register func(MethodKey, NativeMethod)) {
 		className, err := machine.Heap.ClassName(reference)
 		if err != nil {
 			return NativeResult{}, err
+		}
+		if className == "java/lang/StringBuffer" {
+			text, err := get(machine, reference)
+			if err != nil {
+				return NativeResult{}, err
+			}
+			return appendText(machine, receiver, text)
 		}
 		return appendText(machine, receiver, className)
 	})

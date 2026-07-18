@@ -1,6 +1,9 @@
 package jvm
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // ValueKind identifies the verifier-level category stored in a JVM slot.
 type ValueKind uint8
@@ -9,6 +12,7 @@ const (
 	ValueInvalid ValueKind = iota
 	ValueInt
 	ValueLong
+	ValueFloat
 	ValueReference
 	valueTop
 )
@@ -23,8 +27,11 @@ type Value struct {
 	raw  int64
 }
 
-func IntValue(value int32) Value           { return Value{kind: ValueInt, raw: int64(value)} }
-func LongValue(value int64) Value          { return Value{kind: ValueLong, raw: value} }
+func IntValue(value int32) Value  { return Value{kind: ValueInt, raw: int64(value)} }
+func LongValue(value int64) Value { return Value{kind: ValueLong, raw: value} }
+func FloatValue(value float32) Value {
+	return Value{kind: ValueFloat, raw: int64(math.Float32bits(value))}
+}
 func ReferenceValue(value Reference) Value { return Value{kind: ValueReference, raw: int64(value)} }
 
 func (v Value) Kind() ValueKind { return v.kind }
@@ -41,6 +48,13 @@ func (v Value) Int64() (int64, error) {
 		return 0, fmt.Errorf("value kind is %s, want long", v.kind)
 	}
 	return v.raw, nil
+}
+
+func (v Value) Float32() (float32, error) {
+	if v.kind != ValueFloat {
+		return 0, fmt.Errorf("value kind is %s, want float", v.kind)
+	}
+	return math.Float32frombits(uint32(v.raw)), nil
 }
 
 func (v Value) Reference() (Reference, error) {
@@ -65,6 +79,8 @@ func (k ValueKind) String() string {
 		return "int"
 	case ValueLong:
 		return "long"
+	case ValueFloat:
+		return "float"
 	case ValueReference:
 		return "reference"
 	case valueTop:

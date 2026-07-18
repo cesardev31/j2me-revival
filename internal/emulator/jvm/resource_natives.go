@@ -25,17 +25,35 @@ func RegisterResourceNatives(registry *NativeRegistry, provider resources.Provid
 		{"java/io/InputStream", "read", "([B)I"}:                                                inputStreamReadArray,
 		{"java/io/InputStream", "read", "([BII)I"}:                                              inputStreamReadRange,
 		{"java/io/InputStream", "skip", "(J)J"}:                                                 inputStreamSkip,
+		{"java/io/InputStream", "mark", "(I)V"}:                                                 inputStreamMark,
+		{"java/io/InputStream", "reset", "()V"}:                                                 inputStreamReset,
 		{"java/io/InputStream", "markSupported", "()Z"}:                                         inputStreamMarkSupported,
 		{"java/io/InputStream", "available", "()I"}:                                             inputStreamAvailable,
 		{"java/io/InputStream", "close", "()V"}:                                                 inputStreamClose,
 		{"java/io/ByteArrayInputStream", "<init>", "([B)V"}:                                     byteArrayInputStreamInit,
+		{"java/io/ByteArrayOutputStream", "<init>", "()V"}:                                      byteArrayOutputStreamInit,
+		{"java/io/ByteArrayOutputStream", "<init>", "(I)V"}:                                     byteArrayOutputStreamInitCapacity,
+		{"java/io/ByteArrayOutputStream", "write", "(I)V"}:                                      byteArrayOutputStreamWriteOne,
+		{"java/io/ByteArrayOutputStream", "write", "([BII)V"}:                                   byteArrayOutputStreamWriteRange,
+		{"java/io/ByteArrayOutputStream", "toByteArray", "()[B"}:                                byteArrayOutputStreamToByteArray,
+		{"java/io/DataOutputStream", "<init>", "(Ljava/io/OutputStream;)V"}:                     dataOutputStreamInit,
+		{"java/io/DataOutputStream", "writeByte", "(I)V"}:                                       dataOutputStreamWriteByte,
+		{"java/io/DataOutputStream", "writeShort", "(I)V"}:                                      dataOutputStreamWriteShort,
 		{"java/io/DataInputStream", "<init>", "(Ljava/io/InputStream;)V"}:                       dataInputStreamInit,
 		{"java/io/DataInputStream", "read", "()I"}:                                              dataInputStreamReadOne,
 		{"java/io/DataInputStream", "read", "([B)I"}:                                            dataInputStreamReadArray,
 		{"java/io/DataInputStream", "read", "([BII)I"}:                                          dataInputStreamReadRange,
 		{"java/io/DataInputStream", "available", "()I"}:                                         dataInputStreamAvailable,
+		{"java/io/DataInputStream", "mark", "(I)V"}:                                             dataInputStreamMark,
+		{"java/io/DataInputStream", "reset", "()V"}:                                             dataInputStreamReset,
+		{"java/io/DataInputStream", "markSupported", "()Z"}:                                     dataInputStreamMarkSupported,
 		{"java/io/DataInputStream", "close", "()V"}:                                             dataInputStreamClose,
 		{"java/io/DataInputStream", "readUTF", "()Ljava/lang/String;"}:                          dataInputStreamReadUTF,
+		{"java/io/DataInputStream", "readByte", "()B"}:                                          dataInputStreamReadByte,
+		{"java/io/DataInputStream", "readShort", "()S"}:                                         dataInputStreamReadShort,
+		{"java/io/DataInputStream", "readInt", "()I"}:                                           dataInputStreamReadInt,
+		{"java/io/DataInputStream", "readUnsignedShort", "()I"}:                                 dataInputStreamReadUnsignedShort,
+		{"java/io/DataInputStream", "skipBytes", "(I)I"}:                                        dataInputStreamSkipBytes,
 	}
 	for key, method := range registrations {
 		if err := registry.Register(key, method); err != nil {
@@ -46,7 +64,15 @@ func RegisterResourceNatives(registry *NativeRegistry, provider resources.Provid
 }
 
 func inputStreamMarkSupported(_ context.Context, _ *Machine, _ Reference, _ []Value) (NativeResult, error) {
-	return NativeResult{Value: IntValue(0), HasValue: true}, nil
+	return NativeResult{Value: IntValue(1), HasValue: true}, nil
+}
+
+func inputStreamMark(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	return NativeResult{}, machine.Heap.MarkInputStream(receiver)
+}
+
+func inputStreamReset(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	return NativeResult{}, machine.Heap.ResetInputStream(receiver)
 }
 
 func inputStreamAvailable(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
@@ -203,6 +229,78 @@ func byteArrayInputStreamInit(_ context.Context, machine *Machine, receiver Refe
 	return NativeResult{}, machine.Heap.InitializeInputStream(receiver, contents)
 }
 
+func byteArrayOutputStreamInit(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	return NativeResult{}, machine.Heap.InitializeByteOutput(receiver, 32)
+}
+
+func byteArrayOutputStreamInitCapacity(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	capacity, _ := arguments[0].Int32()
+	return NativeResult{}, machine.Heap.InitializeByteOutput(receiver, capacity)
+}
+
+func byteArrayOutputStreamWriteOne(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	value, _ := arguments[0].Int32()
+	return NativeResult{}, machine.Heap.WriteByteOutput(receiver, []byte{byte(value)})
+}
+
+func byteArrayOutputStreamWriteRange(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	array, _ := arguments[0].Reference()
+	offset, _ := arguments[1].Int32()
+	length, _ := arguments[2].Int32()
+	contents, err := machine.Heap.ByteArray(array)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	if offset < 0 || length < 0 || int64(offset)+int64(length) > int64(len(contents)) {
+		return NativeResult{}, &JavaException{ClassName: "java/lang/IndexOutOfBoundsException", Message: "invalid output byte range"}
+	}
+	return NativeResult{}, machine.Heap.WriteByteOutput(receiver, contents[offset:offset+length])
+}
+
+func byteArrayOutputStreamToByteArray(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	contents, err := machine.Heap.ByteOutput(receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	return NativeResult{Value: ReferenceValue(machine.Heap.AllocateByteArray(contents)), HasValue: true}, nil
+}
+
+var dataOutputStreamOutputKey = FieldKey{Owner: "java/io/DataOutputStream", Name: "out", Descriptor: "Ljava/io/OutputStream;"}
+
+func dataOutputStreamInit(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	output, err := arguments[0].Reference()
+	if err != nil {
+		return NativeResult{}, err
+	}
+	return NativeResult{}, machine.Heap.PutField(receiver, dataOutputStreamOutputKey, ReferenceValue(output))
+}
+
+func dataOutputStreamOutput(machine *Machine, receiver Reference) (Reference, error) {
+	value, found, err := machine.Heap.GetField(receiver, dataOutputStreamOutputKey)
+	if err != nil || !found {
+		return 0, fmt.Errorf("DataOutputStream %d is not initialized", receiver)
+	}
+	return value.Reference()
+}
+
+func dataOutputStreamWriteByte(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	output, err := dataOutputStreamOutput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	value, _ := arguments[0].Int32()
+	return NativeResult{}, machine.Heap.WriteByteOutput(output, []byte{byte(value)})
+}
+
+func dataOutputStreamWriteShort(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	output, err := dataOutputStreamOutput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	value, _ := arguments[0].Int32()
+	return NativeResult{}, machine.Heap.WriteByteOutput(output, []byte{byte(value >> 8), byte(value)})
+}
+
 var dataInputStreamInputKey = FieldKey{Owner: "java/io/DataInputStream", Name: "in", Descriptor: "Ljava/io/InputStream;"}
 
 func dataInputStreamInit(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
@@ -259,6 +357,29 @@ func dataInputStreamAvailable(ctx context.Context, machine *Machine, receiver Re
 	return inputStreamAvailable(ctx, machine, input, arguments)
 }
 
+func dataInputStreamMark(ctx context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	return inputStreamMark(ctx, machine, input, arguments)
+}
+
+func dataInputStreamReset(ctx context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	return inputStreamReset(ctx, machine, input, arguments)
+}
+
+func dataInputStreamMarkSupported(ctx context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	if _, err := dataInputStreamInput(machine, receiver); err != nil {
+		return NativeResult{}, err
+	}
+	return inputStreamMarkSupported(ctx, machine, receiver, arguments)
+}
+
 func dataInputStreamClose(ctx context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 	input, err := dataInputStreamInput(machine, receiver)
 	if err != nil {
@@ -286,6 +407,70 @@ func dataInputStreamReadUTF(_ context.Context, machine *Machine, receiver Refere
 		return NativeResult{}, &JavaException{ClassName: "java/io/UTFDataFormatException", Message: err.Error()}
 	}
 	return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString(decoded)), HasValue: true}, nil
+}
+
+func dataInputStreamReadUnsignedShort(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	contents, err := readInputStreamFully(machine, input, 2)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	value := int32(contents[0])<<8 | int32(contents[1])
+	return NativeResult{Value: IntValue(value), HasValue: true}, nil
+}
+
+func dataInputStreamReadByte(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	contents, err := readInputStreamFully(machine, input, 1)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	return NativeResult{Value: IntValue(int32(int8(contents[0]))), HasValue: true}, nil
+}
+
+func dataInputStreamReadShort(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	contents, err := readInputStreamFully(machine, input, 2)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	value := int16(uint16(contents[0])<<8 | uint16(contents[1]))
+	return NativeResult{Value: IntValue(int32(value)), HasValue: true}, nil
+}
+
+func dataInputStreamReadInt(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	contents, err := readInputStreamFully(machine, input, 4)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	value := int32(uint32(contents[0])<<24 | uint32(contents[1])<<16 | uint32(contents[2])<<8 | uint32(contents[3]))
+	return NativeResult{Value: IntValue(value), HasValue: true}, nil
+}
+
+func dataInputStreamSkipBytes(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	input, err := dataInputStreamInput(machine, receiver)
+	if err != nil {
+		return NativeResult{}, err
+	}
+	amount, _ := arguments[0].Int32()
+	if amount <= 0 {
+		return NativeResult{Value: IntValue(0), HasValue: true}, nil
+	}
+	skipped, err := machine.Heap.SkipInputStream(input, int64(amount))
+	return NativeResult{Value: IntValue(int32(skipped)), HasValue: err == nil}, err
 }
 
 func readInputStreamFully(machine *Machine, input Reference, length int) ([]byte, error) {
