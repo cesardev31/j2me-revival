@@ -96,6 +96,11 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 	register(MethodKey{"java/io/PrintStream", "println", "(Ljava/lang/String;)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{}, nil
 	})
+	register(MethodKey{"com/nokia/mid/ui/DeviceControl", "setLights", "(II)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		// Desktop hosts do not expose the phone keypad/backlight. Treat the
+		// request as successfully applied so Nokia-targeted games keep running.
+		return NativeResult{}, nil
+	})
 	register(MethodKey{"java/lang/Object", "getClass", "()Ljava/lang/Class;"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		className, err := machine.Heap.ClassName(receiver)
 		if err != nil {
@@ -105,6 +110,8 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 	})
 	registerStringBufferNatives(register)
 	registerHashtableNatives(register)
+	registerRandomNatives(register)
+	registerVectorNatives(register)
 	register(MethodKey{"java/lang/String", "<init>", "()V"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		return NativeResult{}, machine.Heap.InitializeString(receiver, "")
 	})
@@ -125,6 +132,52 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 			return NativeResult{}, &JavaException{ClassName: "java/lang/IndexOutOfBoundsException", Message: "invalid String byte range"}
 		}
 		text, err := decodeStringBytes(contents[offset:offset+length], charset)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{}, machine.Heap.InitializeString(receiver, text)
+	})
+	register(MethodKey{"java/lang/String", "<init>", "([BLjava/lang/String;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		bytesReference, _ := arguments[0].Reference()
+		contents, err := machine.Heap.ByteArray(bytesReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		charsetReference, _ := arguments[1].Reference()
+		charset, err := machine.Heap.String(charsetReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		text, err := decodeStringBytes(contents, charset)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{}, machine.Heap.InitializeString(receiver, text)
+	})
+	register(MethodKey{"java/lang/String", "<init>", "([BII)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		bytesReference, _ := arguments[0].Reference()
+		contents, err := machine.Heap.ByteArray(bytesReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		offset, _ := arguments[1].Int32()
+		length, _ := arguments[2].Int32()
+		if offset < 0 || length < 0 || int64(offset)+int64(length) > int64(len(contents)) {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/StringIndexOutOfBoundsException", Message: "invalid String byte range"}
+		}
+		text, err := decodeStringBytes(contents[offset:offset+length], "ISO-8859-1")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{}, machine.Heap.InitializeString(receiver, text)
+	})
+	register(MethodKey{"java/lang/String", "<init>", "([B)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		bytesReference, _ := arguments[0].Reference()
+		contents, err := machine.Heap.ByteArray(bytesReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		text, err := decodeStringBytes(contents, "ISO-8859-1")
 		if err != nil {
 			return NativeResult{}, err
 		}
@@ -191,6 +244,16 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		}
 		return NativeResult{}, machine.EnqueueRunnable(reference)
 	})
+	register(MethodKey{"java/lang/Thread", "currentThread", "()Ljava/lang/Thread;"}, func(_ context.Context, machine *Machine, _ Reference, _ []Value) (NativeResult, error) {
+		thread, err := machine.Heap.AllocateObject("java/lang/Thread")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{Value: ReferenceValue(thread), HasValue: true}, nil
+	})
+	register(MethodKey{"java/lang/Thread", "setPriority", "(I)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	})
 	register(MethodKey{"java/lang/Thread", "yield", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{}, nil
 	})
@@ -202,6 +265,11 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		return NativeResult{}, clock.Sleep(ctx, time.Duration(milliseconds)*time.Millisecond)
 	})
 	register(MethodKey{"javax/microedition/midlet/MIDlet", "<init>", "()V"}, noOpConstructor)
+	// MIDP UI classes are host-provided. Their Java constructors have no
+	// state to initialize in the compatibility layer, but application classes
+	// still invoke them with invokespecial during construction.
+	register(MethodKey{"javax/microedition/lcdui/Displayable", "<init>", "()V"}, noOpConstructor)
+	register(MethodKey{"javax/microedition/lcdui/Canvas", "<init>", "()V"}, noOpConstructor)
 	register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "<init>", "(Z)V"}, noOpConstructor)
 	register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "<init>", "()V"}, noOpConstructor)
 	register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "getKeyCode", "(I)I"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
@@ -209,6 +277,12 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 	})
 	register(MethodKey{"javax/microedition/lcdui/Canvas", "setFullScreenMode", "(Z)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{}, nil
+	})
+	register(MethodKey{"javax/microedition/lcdui/Canvas", "getWidth", "()I"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{Value: IntValue(240), HasValue: true}, nil
+	})
+	register(MethodKey{"javax/microedition/lcdui/Canvas", "getHeight", "()I"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		return NativeResult{Value: IntValue(320), HasValue: true}, nil
 	})
 	register(MethodKey{"javax/microedition/lcdui/Display", "getDisplay", "(Ljavax/microedition/midlet/MIDlet;)Ljavax/microedition/lcdui/Display;"}, func(_ context.Context, machine *Machine, _ Reference, _ []Value) (NativeResult, error) {
 		display, err := machine.Heap.AllocateObject("javax/microedition/lcdui/Display")
@@ -220,6 +294,17 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 	register(MethodKey{"javax/microedition/lcdui/Display", "setCurrent", "(Ljavax/microedition/lcdui/Displayable;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		key := FieldKey{Owner: "javax/microedition/lcdui/Display", Name: "current", Descriptor: "Ljavax/microedition/lcdui/Displayable;"}
 		return NativeResult{}, machine.Heap.PutField(receiver, key, arguments[0])
+	})
+	register(MethodKey{"javax/microedition/lcdui/Display", "getCurrent", "()Ljavax/microedition/lcdui/Displayable;"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		key := FieldKey{Owner: "javax/microedition/lcdui/Display", Name: "current", Descriptor: "Ljavax/microedition/lcdui/Displayable;"}
+		current, found, err := machine.Heap.GetField(receiver, key)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if !found {
+			current = ReferenceValue(0)
+		}
+		return NativeResult{Value: current, HasValue: true}, nil
 	})
 	register(MethodKey{"javax/microedition/lcdui/Display", "vibrate", "(I)Z"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{Value: IntValue(0), HasValue: true}, nil
@@ -278,11 +363,59 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 			return NativeResult{Value: IntValue(operation(left, right)), HasValue: true}, nil
 		})
 	}
+	for name, operation := range map[string]func(int64, int64) int64{
+		"min": func(left, right int64) int64 {
+			if left < right {
+				return left
+			}
+			return right
+		},
+		"max": func(left, right int64) int64 {
+			if left > right {
+				return left
+			}
+			return right
+		},
+	} {
+		register(MethodKey{"java/lang/Math", name, "(JJ)J"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+			left, _ := arguments[0].Int64()
+			right, _ := arguments[1].Int64()
+			return NativeResult{Value: LongValue(operation(left, right)), HasValue: true}, nil
+		})
+	}
 
 	propertyCopy := make(map[string]string, len(properties))
 	for key, value := range properties {
 		propertyCopy[key] = value
 	}
+	systemProperties := map[string]string{
+		"microedition.platform":      "J2ME Revival Linux",
+		"microedition.configuration": "CLDC-1.1",
+		"microedition.profiles":      "MIDP-2.0",
+		"microedition.locale":        "en-US",
+		"user.language":              "en",
+		"user.country":               "US",
+		"file.separator":             "/",
+		"line.separator":             "\n",
+	}
+	for key, value := range propertyCopy {
+		systemProperties[key] = value
+	}
+	register(MethodKey{"java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		keyReference, err := arguments[0].Reference()
+		if err != nil {
+			return NativeResult{}, err
+		}
+		key, err := machine.Heap.String(keyReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		value, found := systemProperties[key]
+		if !found {
+			return NativeResult{Value: ReferenceValue(0), HasValue: true}, nil
+		}
+		return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString(value)), HasValue: true}, nil
+	})
 	register(MethodKey{"javax/microedition/midlet/MIDlet", "getAppProperty", "(Ljava/lang/String;)Ljava/lang/String;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
 		keyRef, err := arguments[0].Reference()
 		if err != nil {
@@ -294,7 +427,10 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		}
 		value, found := propertyCopy[key]
 		if !found {
-			return NativeResult{Value: ReferenceValue(0), HasValue: true}, nil
+			// A number of legacy MIDlets call trim() on optional vendor
+			// properties without checking for null first. Empty is the useful
+			// compatibility value for an absent optional property.
+			return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString("")), HasValue: true}, nil
 		}
 		return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString(value)), HasValue: true}, nil
 	})
@@ -332,6 +468,97 @@ func registerHashtableNatives(register func(MethodKey, NativeMethod)) {
 		previous, err := machine.Heap.HashtablePut(receiver, key, value)
 		return NativeResult{Value: ReferenceValue(previous), HasValue: true}, err
 	})
+	register(MethodKey{"java/util/Hashtable", "remove", "(Ljava/lang/Object;)Ljava/lang/Object;"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		key, err := arguments[0].Reference()
+		if err != nil {
+			return NativeResult{}, err
+		}
+		previous, err := machine.Heap.HashtableRemove(receiver, key)
+		return NativeResult{Value: ReferenceValue(previous), HasValue: true}, err
+	})
+}
+
+func registerRandomNatives(register func(MethodKey, NativeMethod)) {
+	register(MethodKey{"java/util/Random", "<init>", "()V"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{}, machine.Heap.InitializeRandom(receiver, 1)
+	})
+	register(MethodKey{"java/util/Random", "<init>", "(J)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		seed, err := arguments[0].Int64()
+		if err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{}, machine.Heap.InitializeRandom(receiver, seed)
+	})
+	register(MethodKey{"java/util/Random", "nextInt", "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		value, err := machine.Heap.RandomNextInt(receiver)
+		return NativeResult{Value: IntValue(value), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Random", "nextInt", "(I)I"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		bound, err := arguments[0].Int32()
+		if err != nil {
+			return NativeResult{}, err
+		}
+		value, err := machine.Heap.RandomNextIntBounded(receiver, bound)
+		return NativeResult{Value: IntValue(value), HasValue: true}, err
+	})
+}
+
+func registerVectorNatives(register func(MethodKey, NativeMethod)) {
+	register(MethodKey{"java/util/Vector", "<init>", "()V"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{}, machine.Heap.InitializeVector(receiver, 10)
+	})
+	register(MethodKey{"java/util/Vector", "<init>", "(I)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		capacity, _ := arguments[0].Int32()
+		return NativeResult{}, machine.Heap.InitializeVector(receiver, capacity)
+	})
+	register(MethodKey{"java/util/Vector", "<init>", "(II)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		capacity, _ := arguments[0].Int32()
+		return NativeResult{}, machine.Heap.InitializeVector(receiver, capacity)
+	})
+	register(MethodKey{"java/util/Vector", "size", "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		size, err := machine.Heap.VectorSize(receiver)
+		return NativeResult{Value: IntValue(size), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Vector", "elementAt", "(I)Ljava/lang/Object;"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		index, _ := arguments[0].Int32()
+		value, err := machine.Heap.VectorElementAt(receiver, index)
+		return NativeResult{Value: ReferenceValue(value), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Vector", "firstElement", "()Ljava/lang/Object;"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		value, err := machine.Heap.VectorElementAt(receiver, 0)
+		return NativeResult{Value: ReferenceValue(value), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Vector", "lastElement", "()Ljava/lang/Object;"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		size, err := machine.Heap.VectorSize(receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		value, err := machine.Heap.VectorElementAt(receiver, size-1)
+		return NativeResult{Value: ReferenceValue(value), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Vector", "addElement", "(Ljava/lang/Object;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Reference()
+		_, err := machine.Heap.VectorAdd(receiver, value)
+		return NativeResult{}, err
+	})
+	register(MethodKey{"java/util/Vector", "removeElementAt", "(I)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		index, _ := arguments[0].Int32()
+		_, err := machine.Heap.VectorRemoveElementAt(receiver, index)
+		return NativeResult{}, err
+	})
+	register(MethodKey{"java/util/Vector", "removeElement", "(Ljava/lang/Object;)Z"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Reference()
+		removed, err := machine.Heap.VectorRemoveElement(receiver, value)
+		return NativeResult{Value: IntValue(boolInt(removed)), HasValue: true}, err
+	})
+	register(MethodKey{"java/util/Vector", "removeAllElements", "()V"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{}, machine.Heap.VectorRemoveAll(receiver)
+	})
+	register(MethodKey{"java/util/Vector", "setElementAt", "(Ljava/lang/Object;I)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Reference()
+		index, _ := arguments[1].Int32()
+		return NativeResult{}, machine.Heap.VectorSetElementAt(receiver, value, index)
+	})
 }
 
 func decodeStringBytes(contents []byte, charset string) (string, error) {
@@ -361,6 +588,23 @@ func decodeStringBytes(contents []byte, charset string) (string, error) {
 
 func registerStringNatives(register func(MethodKey, NativeMethod)) {
 	units := func(text string) []uint16 { return utf16.Encode([]rune(text)) }
+	register(MethodKey{"java/lang/String", "toCharArray", "()[C"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		text, err := machine.Heap.String(receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		encoded := units(text)
+		array, err := machine.Heap.AllocateArray("C", int32(len(encoded)))
+		if err != nil {
+			return NativeResult{}, err
+		}
+		for index, character := range encoded {
+			if err := machine.Heap.ArrayStore(array, int32(index), IntValue(int32(character))); err != nil {
+				return NativeResult{}, err
+			}
+		}
+		return NativeResult{Value: ReferenceValue(array), HasValue: true}, nil
+	})
 	register(MethodKey{"java/lang/String", "length", "()I"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		text, err := machine.Heap.String(receiver)
 		return NativeResult{Value: IntValue(int32(len(units(text)))), HasValue: err == nil}, err
@@ -406,6 +650,54 @@ func registerStringNatives(register func(MethodKey, NativeMethod)) {
 	register(MethodKey{"java/lang/String", "indexOf", "(II)I"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		return indexOf(machine, receiver, arguments)
 	})
+	indexOfString := func(machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		text, err := machine.Heap.String(receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		needleReference, err := arguments[0].Reference()
+		if err != nil || needleReference == 0 {
+			return NativeResult{Value: IntValue(-1), HasValue: true}, nil
+		}
+		needle, err := machine.Heap.String(needleReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		start := int32(0)
+		if len(arguments) > 1 {
+			start, _ = arguments[1].Int32()
+			if start < 0 {
+				start = 0
+			}
+		}
+		textUnits := units(text)
+		needleUnits := units(needle)
+		if len(needleUnits) == 0 {
+			if int(start) > len(textUnits) {
+				return NativeResult{Value: IntValue(int32(len(textUnits))), HasValue: true}, nil
+			}
+			return NativeResult{Value: IntValue(start), HasValue: true}, nil
+		}
+		for index := int(start); index+len(needleUnits) <= len(textUnits); index++ {
+			found := true
+			for offset := range needleUnits {
+				if textUnits[index+offset] != needleUnits[offset] {
+					found = false
+					break
+				}
+			}
+			if found {
+				return NativeResult{Value: IntValue(int32(index)), HasValue: true}, nil
+			}
+		}
+		return NativeResult{Value: IntValue(-1), HasValue: true}, nil
+	}
+	register(MethodKey{"java/lang/String", "indexOf", "(Ljava/lang/String;)I"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		return indexOfString(machine, receiver, arguments)
+	})
+	register(MethodKey{"java/lang/String", "indexOf", "(Ljava/lang/String;I)I"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		return indexOfString(machine, receiver, arguments)
+	})
 	register(MethodKey{"java/lang/String", "substring", "(II)Ljava/lang/String;"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		text, err := machine.Heap.String(receiver)
 		if err != nil {
@@ -428,6 +720,15 @@ func registerStringNatives(register func(MethodKey, NativeMethod)) {
 		suffixReference, _ := arguments[0].Reference()
 		suffix, err := machine.Heap.String(suffixReference)
 		return NativeResult{Value: IntValue(boolInt(strings.HasSuffix(text, suffix))), HasValue: err == nil}, err
+	})
+	register(MethodKey{"java/lang/String", "startsWith", "(Ljava/lang/String;)Z"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		text, err := machine.Heap.String(receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		prefixReference, _ := arguments[0].Reference()
+		prefix, err := machine.Heap.String(prefixReference)
+		return NativeResult{Value: IntValue(boolInt(strings.HasPrefix(text, prefix))), HasValue: err == nil}, err
 	})
 	register(MethodKey{"java/lang/String", "equals", "(Ljava/lang/Object;)Z"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		text, err := machine.Heap.String(receiver)

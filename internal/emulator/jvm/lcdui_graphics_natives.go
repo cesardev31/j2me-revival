@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/j2me-revival/j2me-revival/api"
+	"github.com/j2me-revival/j2me-revival/internal/graphics/bitmap"
 	"github.com/j2me-revival/j2me-revival/internal/graphics/framebuffer"
 )
 
@@ -23,12 +24,13 @@ type graphicsContext struct {
 // GraphicsStore owns mutable Java ME drawing state while the framebuffer owns
 // pixels. Neither SDL nor Flutter is visible at this boundary.
 type GraphicsStore struct {
-	mu       sync.Mutex
-	contexts map[Reference]*graphicsContext
+	mu             sync.Mutex
+	contexts       map[Reference]*graphicsContext
+	canvasGraphics map[Reference]Reference
 }
 
 func NewGraphicsStore() *GraphicsStore {
-	return &GraphicsStore{contexts: make(map[Reference]*graphicsContext)}
+	return &GraphicsStore{contexts: make(map[Reference]*graphicsContext), canvasGraphics: make(map[Reference]Reference)}
 }
 
 func (s *GraphicsStore) create(heap *Heap, target *framebuffer.Buffer) (Reference, error) {
@@ -39,6 +41,27 @@ func (s *GraphicsStore) create(heap *Heap, target *framebuffer.Buffer) (Referenc
 	width, height := target.Dimensions()
 	s.mu.Lock()
 	s.contexts[reference] = &graphicsContext{target: target, clip: framebuffer.Rect{Width: width, Height: height}}
+	s.mu.Unlock()
+	return reference, nil
+}
+
+func (s *GraphicsStore) forCanvas(heap *Heap, canvas Reference, target *framebuffer.Buffer) (Reference, error) {
+	s.mu.Lock()
+	reference := s.canvasGraphics[canvas]
+	s.mu.Unlock()
+	if reference != 0 {
+		return reference, nil
+	}
+	reference, err := s.create(heap, target)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	if existing := s.canvasGraphics[canvas]; existing != 0 {
+		reference = existing
+	} else {
+		s.canvasGraphics[canvas] = reference
+	}
 	s.mu.Unlock()
 	return reference, nil
 }
@@ -59,6 +82,57 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 		return fmt.Errorf("LCDUI graphics dependencies are required")
 	}
 	register := func(key MethodKey, method NativeMethod) error { return registry.Register(key, method) }
+	repaint := func(ctx context.Context, machine *Machine, receiver Reference) (NativeResult, error) {
+		graphicsReference, err := graphics.forCanvas(machine.Heap, receiver, screen)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		className, err := machine.Heap.ClassName(receiver)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		class, method, err := machine.resolveMethod(ctx, className, "paint", "(Ljavax/microedition/lcdui/Graphics;)V")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		execution, err := machine.Start(ctx, class, method, []Value{ReferenceValue(receiver), ReferenceValue(graphicsReference)})
+		if err != nil {
+			return NativeResult{}, err
+		}
+		// Some MIDP games repaint a large off-screen surface (Prince of Persia
+		// uses 640x360 even on a 240x320 device). Keep the normal lifecycle
+		// budget bounded, but allow one paint pass enough instructions to finish.
+		result, err := execution.Run(ctx, 50_000_000)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		if result.Reason != StopReturned {
+			return NativeResult{}, fmt.Errorf("paint exceeded execution budget")
+		}
+		if len(publishers) > 0 && publishers[0] != nil {
+			frame, err := screen.Snapshot()
+			if err != nil {
+				return NativeResult{}, err
+			}
+			publishers[0].Publish(frame)
+		}
+		return NativeResult{}, nil
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Canvas", "repaint", "()V"}, func(ctx context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return repaint(ctx, machine, receiver)
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Canvas", "repaint", "(IIII)V"}, func(ctx context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		return repaint(ctx, machine, receiver)
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Canvas", "serviceRepaints", "()V"}, func(_ context.Context, _ *Machine, _ Reference, _ []Value) (NativeResult, error) {
+		return NativeResult{}, nil
+	}); err != nil {
+		return err
+	}
 	if err := register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "getGraphics", "()Ljavax/microedition/lcdui/Graphics;"}, func(_ context.Context, machine *Machine, _ Reference, _ []Value) (NativeResult, error) {
 		reference, err := graphics.create(machine.Heap, screen)
 		return NativeResult{Value: ReferenceValue(reference), HasValue: err == nil}, err
@@ -90,6 +164,21 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "setColor", "(I)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		color, _ := arguments[0].Int32()
 		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error { state.color = uint32(color) & 0xffffff; return nil })
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"com/nokia/mid/ui/DirectUtils", "getDirectGraphics", "(Ljavax/microedition/lcdui/Graphics;)Lcom/nokia/mid/ui/DirectGraphics;"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		reference, err := arguments[0].Reference()
+		return NativeResult{Value: ReferenceValue(reference), HasValue: err == nil}, err
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"com/nokia/mid/ui/DirectGraphics", "setARGBColor", "(I)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		color, _ := arguments[0].Int32()
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.color = uint32(color) & 0xffffff
+			return nil
+		})
 	}); err != nil {
 		return err
 	}
@@ -128,6 +217,8 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 		"getClipY":      func(state *graphicsContext) int { return state.clip.Y - state.translateY },
 		"getClipWidth":  func(state *graphicsContext) int { return state.clip.Width },
 		"getClipHeight": func(state *graphicsContext) int { return state.clip.Height },
+		"getTranslateX": func(state *graphicsContext) int { return state.translateX },
+		"getTranslateY": func(state *graphicsContext) int { return state.translateY },
 	} {
 		name, dimension := name, dimension
 		if err := register(MethodKey{"javax/microedition/lcdui/Graphics", name, "()I"}, func(_ context.Context, _ *Machine, receiver Reference, _ []Value) (result NativeResult, err error) {
@@ -144,6 +235,47 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 		x, _ := arguments[0].Int32()
 		y, _ := arguments[1].Int32()
 		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error { state.translateX += int(x); state.translateY += int(y); return nil })
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "drawRGB", "([IIIIIIIZ)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		array, _ := arguments[0].Reference()
+		offset, _ := arguments[1].Int32()
+		scanLength, _ := arguments[2].Int32()
+		x, _ := arguments[3].Int32()
+		y, _ := arguments[4].Int32()
+		width, _ := arguments[5].Int32()
+		height, _ := arguments[6].Int32()
+		processAlpha, _ := arguments[7].Int32()
+		if width < 0 || height < 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "negative drawRGB dimensions"}
+		}
+		if width == 0 || height == 0 {
+			return NativeResult{}, nil
+		}
+		packed := make([]int32, int(width)*int(height))
+		for row := int32(0); row < height; row++ {
+			for column := int32(0); column < width; column++ {
+				sourceIndex := offset + row*scanLength + column
+				value, component, err := machine.Heap.ArrayLoad(array, sourceIndex)
+				if err != nil || component != "I" {
+					return NativeResult{}, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "drawRGB source range outside int[]"}
+				}
+				pixel, err := value.Int32()
+				if err != nil {
+					return NativeResult{}, err
+				}
+				packed[int(row)*int(width)+int(column)] = pixel
+			}
+		}
+		image, err := bitmap.FromARGB(packed, int(width), int(height), processAlpha != 0)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.target.DrawBitmap(image, int(x)+state.translateX, int(y)+state.translateY, state.clip)
+			return nil
+		})
 	}); err != nil {
 		return err
 	}

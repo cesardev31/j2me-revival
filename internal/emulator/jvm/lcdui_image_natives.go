@@ -3,15 +3,54 @@ package jvm
 import (
 	"context"
 	"fmt"
+	"io"
+	"strings"
 	"sync"
 
 	"github.com/j2me-revival/j2me-revival/internal/graphics/bitmap"
 	"github.com/j2me-revival/j2me-revival/internal/graphics/framebuffer"
+	"github.com/j2me-revival/j2me-revival/internal/resources"
 )
 
 type storedImage struct {
 	bitmap  bitmap.Image
 	surface *framebuffer.Buffer
+}
+
+func RegisterLCDUIImageResourceNative(registry *NativeRegistry, images *ImageStore, provider resources.Provider) error {
+	if registry == nil || images == nil || provider == nil {
+		return fmt.Errorf("image resource dependencies are required")
+	}
+	return registry.Register(MethodKey{"javax/microedition/lcdui/Image", "createImage", "(Ljava/lang/String;)Ljavax/microedition/lcdui/Image;"}, func(ctx context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		pathReference, err := arguments[0].Reference()
+		if err != nil || pathReference == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "image path is null"}
+		}
+		resourcePath, err := machine.Heap.String(pathReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		resourcePath = strings.TrimPrefix(resourcePath, "/")
+		reader, err := provider.Open(ctx, resourcePath)
+		if err != nil {
+			return NativeResult{}, &JavaException{ClassName: "java/io/IOException", Message: err.Error()}
+		}
+		defer reader.Close()
+		contents, err := io.ReadAll(reader)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		image, err := bitmap.Decode(contents)
+		if err != nil {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: err.Error()}
+		}
+		reference, err := machine.Heap.AllocateObject("javax/microedition/lcdui/Image")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		images.bind(reference, image)
+		return NativeResult{Value: ReferenceValue(reference), HasValue: true}, nil
+	})
 }
 
 // ImageStore binds Java Image references to UI-independent RGBA bitmaps.

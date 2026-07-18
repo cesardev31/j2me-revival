@@ -53,6 +53,21 @@ func TestInterpreterYieldsAndResumesLoop(t *testing.T) {
 	assertIntResult(t, frame, 3)
 }
 
+func TestInterpreterExecutesWideLocalsAndIncrement(t *testing.T) {
+	code := []byte{
+		0x04,                   // iconst_1
+		0xc4, 0x36, 0x01, 0x00, // wide istore 256
+		0xc4, 0x84, 0x01, 0x00, 1, 44, // wide iinc 256, 300
+		0xc4, 0x15, 0x01, 0x00, // wide iload 256
+		0xac, // ireturn
+	}
+	frame := newTestFrame(t, code, 2, 257)
+	if _, err := NewInterpreter().Execute(context.Background(), frame, 20); err != nil {
+		t.Fatalf("Execute returned an error: %v", err)
+	}
+	assertIntResult(t, frame, 301)
+}
+
 func TestInterpreterHandlesLongCategoryTwoValues(t *testing.T) {
 	frame := newTestFrame(t, []byte{0x0a, 0x0a, 0x61, 0xad}, 4, 0)
 	_, err := NewInterpreter().Execute(context.Background(), frame, 10)

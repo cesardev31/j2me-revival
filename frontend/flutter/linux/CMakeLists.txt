@@ -57,6 +57,26 @@ pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
+# Build the Go bridge as part of every Flutter bundle and place it next to the
+# Flutter runtime libraries, where the runner's $ORIGIN/lib RPATH can find it.
+find_program(GO_EXECUTABLE go REQUIRED)
+set(J2ME_REPOSITORY_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+set(J2ME_FFI_LIBRARY "${CMAKE_CURRENT_BINARY_DIR}/libj2me_ffi.so")
+file(GLOB_RECURSE J2ME_GO_SOURCES CONFIGURE_DEPENDS
+  "${J2ME_REPOSITORY_ROOT}/*.go"
+)
+add_custom_command(
+  OUTPUT "${J2ME_FFI_LIBRARY}"
+  COMMAND "${GO_EXECUTABLE}" build -buildmode=c-shared
+    -o "${J2ME_FFI_LIBRARY}" ./bridge/ffi
+  WORKING_DIRECTORY "${J2ME_REPOSITORY_ROOT}"
+  DEPENDS ${J2ME_GO_SOURCES}
+  COMMENT "Building J2ME Go bridge"
+  VERBATIM
+)
+add_custom_target(j2me_ffi ALL DEPENDS "${J2ME_FFI_LIBRARY}")
+add_dependencies(${BINARY_NAME} j2me_ffi)
+
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
 
@@ -98,6 +118,9 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
   COMPONENT Runtime)
 
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
+
+install(FILES "${J2ME_FFI_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
 foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})

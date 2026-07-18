@@ -119,7 +119,8 @@ func openSession(ctx context.Context, filename string, lifecycleBudget uint64, s
 	}
 	properties := map[string]string{"MIDlet-Name": metadata.Name, "MIDlet-Vendor": metadata.Vendor, "MIDlet-Version": metadata.Version}
 	natives := jvm.NewCLDCNativesWithClock(properties, realClock{})
-	if err := jvm.RegisterResourceNatives(natives, jararchive.NewResourceProvider(inspector, file, info.Size())); err != nil {
+	resourceProvider := jararchive.NewResourceProvider(inspector, file, info.Size())
+	if err := jvm.RegisterResourceNatives(natives, resourceProvider); err != nil {
 		return fail(err)
 	}
 	rmsService, err := rmsstore.New(storageBackend, metadata.Vendor+":"+metadata.Name)
@@ -146,6 +147,9 @@ func openSession(ctx context.Context, filename string, lifecycleBudget uint64, s
 	}
 	images := jvm.NewImageStore()
 	if err := jvm.RegisterLCDUIImageNatives(natives, images); err != nil {
+		return fail(err)
+	}
+	if err := jvm.RegisterLCDUIImageResourceNative(natives, images, resourceProvider); err != nil {
 		return fail(err)
 	}
 	screen, err := framebuffer.New(240, 320)
@@ -176,7 +180,10 @@ func openSession(ctx context.Context, filename string, lifecycleBudget uint64, s
 		return fail(fmt.Errorf("startApp exceeded %d instructions", lifecycleBudget))
 	}
 	pendingRunnables := machine.PendingRunnableCount()
-	runnable, ok := machine.DequeueRunnable()
+	runnable, ok, err := dequeuePrimaryRunnable(ctx, machine, loader)
+	if err != nil {
+		return fail(err)
+	}
 	if !ok {
 		return fail(fmt.Errorf("MIDlet did not schedule a Runnable"))
 	}
@@ -188,15 +195,75 @@ func openSession(ctx context.Context, filename string, lifecycleBudget uint64, s
 	if err != nil {
 		return fail(err)
 	}
-	runMethod, found := runnableClass.FindMethod("run", "()V")
+	runOwner, runMethod, found, err := findInheritedMethod(ctx, loader, runnableClass, "run", "()V")
+	if err != nil {
+		return fail(err)
+	}
 	if !found {
 		return fail(fmt.Errorf("scheduled %s has no run()V", runnableClassName))
 	}
-	execution, err := machine.Start(ctx, runnableClass, runMethod, []jvm.Value{jvm.ReferenceValue(runnable)})
+	execution, err := machine.Start(ctx, runOwner, runMethod, []jvm.Value{jvm.ReferenceValue(runnable)})
 	if err != nil {
 		return fail(err)
 	}
 	return &Session{Name: metadata.Name, ConstructorInstructions: constructorResult.Instructions, StartInstructions: startResult.Instructions, PendingRunnables: pendingRunnables, file: file, machine: machine, loader: loader, receiver: runnable, execution: execution, screen: screen, frames: frames, inputs: make(chan inputEvent, 32), audio: audioService}, nil
+}
+
+func dequeuePrimaryRunnable(ctx context.Context, machine *jvm.Machine, loader *classloader.ArchiveLoader) (jvm.Reference, bool, error) {
+	var first jvm.Reference
+	for {
+		runnable, ok := machine.DequeueRunnable()
+		if !ok {
+			if first == 0 {
+				return 0, false, nil
+			}
+			return first, true, nil
+		}
+		if first == 0 {
+			first = runnable
+		}
+		className, err := machine.Heap.ClassName(runnable)
+		if err != nil {
+			return 0, false, err
+		}
+		if runnableIsCanvas(ctx, loader, className) {
+			return runnable, true, nil
+		}
+	}
+}
+
+func runnableIsCanvas(ctx context.Context, loader *classloader.ArchiveLoader, className string) bool {
+	for current := className; current != ""; {
+		if current == "javax/microedition/lcdui/Canvas" || current == "javax/microedition/lcdui/game/GameCanvas" {
+			return true
+		}
+		if current == "javax/microedition/lcdui/Displayable" || current == "javax/microedition/midlet/MIDlet" || current == "java/lang/Object" {
+			return false
+		}
+		class, err := loader.Load(ctx, current)
+		if err != nil {
+			return false
+		}
+		current = class.SuperName
+	}
+	return false
+}
+
+func findInheritedMethod(ctx context.Context, loader *classloader.ArchiveLoader, class *classfile.Class, name, descriptor string) (*classfile.Class, *classfile.Member, bool, error) {
+	for current := class; current != nil; {
+		if method, found := current.FindMethod(name, descriptor); found {
+			return current, method, true, nil
+		}
+		if current.SuperName == "" {
+			break
+		}
+		next, err := loader.Load(ctx, current.SuperName)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		current = next
+	}
+	return class, nil, false, nil
 }
 
 func defaultStorageBackend() (storage.Store, error) {

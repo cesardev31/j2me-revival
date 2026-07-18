@@ -24,6 +24,8 @@ type mediaPlayer struct {
 	level       int
 	listener    Reference
 	generation  uint64
+	loopCount   int32
+	mediaTime   int64
 }
 
 // MediaStore owns Java Player state and delegates only normalized playback to
@@ -63,7 +65,7 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 			return NativeResult{}, err
 		}
 		media.mu.Lock()
-		media.players[reference] = &mediaPlayer{contentType: contentType, encoded: contents, state: playerUnrealized, level: 100}
+		media.players[reference] = &mediaPlayer{contentType: contentType, encoded: contents, state: playerUnrealized, level: 100, loopCount: 1}
 		media.mu.Unlock()
 		return NativeResult{Value: ReferenceValue(reference), HasValue: true}, nil
 	}); err != nil {
@@ -122,6 +124,46 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 	}); err != nil {
 		return err
 	}
+	if err := register(MethodKey{"javax/microedition/media/Player", "deallocate", "()V"}, func(ctx context.Context, _ *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		media.mu.Lock()
+		player := media.players[receiver]
+		if player == nil {
+			media.mu.Unlock()
+			return NativeResult{}, fmt.Errorf("unknown Player reference %d", receiver)
+		}
+		wasStarted := player.state == playerStarted
+		player.state = playerRealized
+		player.generation++
+		media.mu.Unlock()
+		if wasStarted {
+			if err := media.service.Stop(ctx); err != nil {
+				return NativeResult{}, &JavaException{ClassName: "javax/microedition/media/MediaException", Message: err.Error()}
+			}
+		}
+		return NativeResult{}, nil
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/media/Player", "close", "()V"}, func(ctx context.Context, _ *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		media.mu.Lock()
+		player := media.players[receiver]
+		if player == nil {
+			media.mu.Unlock()
+			return NativeResult{}, nil
+		}
+		wasStarted := player.state == playerStarted
+		player.state = 0
+		player.generation++
+		media.mu.Unlock()
+		if wasStarted {
+			if err := media.service.Stop(ctx); err != nil {
+				return NativeResult{}, &JavaException{ClassName: "javax/microedition/media/MediaException", Message: err.Error()}
+			}
+		}
+		return NativeResult{}, nil
+	}); err != nil {
+		return err
+	}
 	if err := register(MethodKey{"javax/microedition/media/Player", "getState", "()I"}, func(_ context.Context, _ *Machine, receiver Reference, _ []Value) (NativeResult, error) {
 		media.mu.Lock()
 		defer media.mu.Unlock()
@@ -130,6 +172,64 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 			return NativeResult{}, fmt.Errorf("unknown Player reference %d", receiver)
 		}
 		return NativeResult{Value: IntValue(player.state), HasValue: true}, nil
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/media/Player", "setLoopCount", "(I)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		count, _ := arguments[0].Int32()
+		if count == 0 || count < -1 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "invalid Player loop count"}
+		}
+		media.mu.Lock()
+		defer media.mu.Unlock()
+		player := media.players[receiver]
+		if player == nil {
+			return NativeResult{}, fmt.Errorf("unknown Player reference %d", receiver)
+		}
+		if player.state == playerStarted {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalStateException", Message: "cannot change loop count while started"}
+		}
+		player.loopCount = count
+		return NativeResult{}, nil
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/media/Player", "setMediaTime", "(J)J"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		position, _ := arguments[0].Int64()
+		if position < 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "negative media time"}
+		}
+		media.mu.Lock()
+		defer media.mu.Unlock()
+		player := media.players[receiver]
+		if player == nil {
+			return NativeResult{}, fmt.Errorf("unknown Player reference %d", receiver)
+		}
+		player.mediaTime = position
+		return NativeResult{Value: LongValue(position), HasValue: true}, nil
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/media/Player", "getMediaTime", "()J"}, func(_ context.Context, _ *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		media.mu.Lock()
+		defer media.mu.Unlock()
+		player := media.players[receiver]
+		if player == nil {
+			return NativeResult{}, fmt.Errorf("unknown Player reference %d", receiver)
+		}
+		return NativeResult{Value: LongValue(player.mediaTime), HasValue: true}, nil
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/media/Player", "getDuration", "()J"}, func(_ context.Context, _ *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		media.mu.Lock()
+		defer media.mu.Unlock()
+		if media.players[receiver] == nil {
+			return NativeResult{}, fmt.Errorf("unknown Player reference %d", receiver)
+		}
+		// TIME_UNKNOWN from the MMAPI contract. The decoded duration becomes
+		// known only after the host audio service starts playback.
+		return NativeResult{Value: LongValue(-1), HasValue: true}, nil
 	}); err != nil {
 		return err
 	}

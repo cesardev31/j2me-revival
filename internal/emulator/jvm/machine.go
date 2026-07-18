@@ -908,7 +908,7 @@ func constantIndex(instruction bytecode.Instruction) uint16 {
 }
 
 func isHostClass(name string) bool {
-	return strings.HasPrefix(name, "java/") || strings.HasPrefix(name, "javax/")
+	return strings.HasPrefix(name, "java/") || strings.HasPrefix(name, "javax/") || strings.HasPrefix(name, "com/nokia/mid/ui/")
 }
 
 func hostSuperclass(name string) string {
@@ -917,11 +917,13 @@ func hostSuperclass(name string) string {
 		return "javax/microedition/lcdui/Canvas"
 	case "javax/microedition/lcdui/Canvas":
 		return "javax/microedition/lcdui/Displayable"
-	case "javax/microedition/lcdui/Displayable", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer", "java/util/Hashtable":
+	case "javax/microedition/lcdui/Displayable", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer", "java/util/Hashtable", "java/util/Random", "java/util/Vector":
 		return "java/lang/Object"
-	case "java/io/ByteArrayInputStream":
+	case "java/io/ByteArrayInputStream", "java/io/DataInputStream":
 		return "java/io/InputStream"
 	case "java/io/InputStream", "java/io/PrintStream":
+		return "java/lang/Object"
+	case "com/nokia/mid/ui/DeviceControl", "com/nokia/mid/ui/DirectGraphics", "com/nokia/mid/ui/DirectUtils":
 		return "java/lang/Object"
 	case "java/lang/Thread":
 		return "java/lang/Object"
@@ -937,7 +939,7 @@ func hostSuperclass(name string) string {
 		return "java/lang/Exception"
 	case "java/lang/Exception":
 		return "java/lang/Throwable"
-	case "java/io/UnsupportedEncodingException":
+	case "java/io/UnsupportedEncodingException", "java/io/EOFException", "java/io/UTFDataFormatException":
 		return "java/io/IOException"
 	case "java/io/IOException":
 		return "java/lang/Exception"

@@ -9,11 +9,15 @@ import "C"
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"sync"
 	"unsafe"
 
 	"github.com/j2me-revival/j2me-revival/api"
+	jararchive "github.com/j2me-revival/j2me-revival/internal/archive/jar"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/bootstrap"
 )
 
@@ -33,6 +37,96 @@ var runtimes = struct {
 }{items: make(map[uint64]*runtime)}
 
 func main() {}
+
+type gameMetadata struct {
+	Name     string `json:"name"`
+	Vendor   string `json:"vendor"`
+	Version  string `json:"version"`
+	IconPath string `json:"iconPath"`
+}
+
+//export J2ME_Inspect
+func J2ME_Inspect(path *C.char, destination *C.char, capacity C.uint64_t) C.int {
+	metadata, file, err := inspectArchive(path)
+	if err != nil {
+		return -1
+	}
+	defer file.Close()
+	contents, err := json.Marshal(gameMetadata{
+		Name: metadata.Name, Vendor: metadata.Vendor,
+		Version: metadata.Version, IconPath: metadata.IconPath,
+	})
+	if err != nil {
+		return -1
+	}
+	return copyBytes(contents, unsafe.Pointer(destination), uint64(capacity), true)
+}
+
+//export J2ME_Icon
+func J2ME_Icon(path *C.char, destination *C.uint8_t, capacity C.uint64_t) C.int {
+	metadata, file, err := inspectArchive(path)
+	if err != nil || metadata.IconPath == "" {
+		return -1
+	}
+	defer file.Close()
+	icon, err := jararchive.NewInspector().OpenIcon(
+		context.Background(), file, fileSize(file), metadata.IconPath,
+	)
+	if err != nil {
+		return -1
+	}
+	defer icon.Close()
+	contents, err := io.ReadAll(icon)
+	if err != nil {
+		return -1
+	}
+	return copyBytes(contents, unsafe.Pointer(destination), uint64(capacity), false)
+}
+
+func inspectArchive(path *C.char) (api.GameMetadata, *os.File, error) {
+	if path == nil {
+		return api.GameMetadata{}, nil, fmt.Errorf("path is required")
+	}
+	file, err := os.Open(C.GoString(path))
+	if err != nil {
+		return api.GameMetadata{}, nil, err
+	}
+	metadata, err := jararchive.NewInspector().Inspect(
+		context.Background(), file, fileSize(file),
+	)
+	if err != nil {
+		file.Close()
+		return api.GameMetadata{}, nil, err
+	}
+	return metadata, file, nil
+}
+
+func fileSize(file *os.File) int64 {
+	info, err := file.Stat()
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+func copyBytes(contents []byte, destination unsafe.Pointer, capacity uint64, terminate bool) C.int {
+	required := len(contents)
+	if terminate {
+		required++
+	}
+	if destination == nil || capacity == 0 {
+		return C.int(len(contents))
+	}
+	if uint64(required) > capacity {
+		return -2
+	}
+	target := unsafe.Slice((*byte)(destination), int(capacity))
+	copy(target, contents)
+	if terminate {
+		target[len(contents)] = 0
+	}
+	return C.int(len(contents))
+}
 
 //export J2ME_Open
 func J2ME_Open(path *C.char) C.uint64_t {

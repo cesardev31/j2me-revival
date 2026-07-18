@@ -2,6 +2,7 @@ package jvm
 
 import (
 	"fmt"
+	"math/rand"
 	"sync"
 )
 
@@ -34,6 +35,8 @@ type heapEntry struct {
 	streamPosition   int
 	streamClosed     bool
 	hashtable        map[hashtableKey]Reference
+	randomSource     *rand.Rand
+	vector           []Reference
 }
 
 type hashtableKey struct {
@@ -96,6 +99,157 @@ func (h *Heap) InitializeHashtable(reference Reference) error {
 	return nil
 }
 
+func (h *Heap) InitializeRandom(reference Reference, seed int64) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return fmt.Errorf("unknown reference %d", reference)
+	}
+	entry.randomSource = rand.New(rand.NewSource(seed))
+	return nil
+}
+
+func (h *Heap) InitializeVector(reference Reference, capacity int32) error {
+	if reference == 0 || capacity < 0 {
+		return fmt.Errorf("invalid Vector capacity")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return fmt.Errorf("unknown reference %d", reference)
+	}
+	entry.vector = make([]Reference, 0, capacity)
+	return nil
+}
+
+func (h *Heap) vectorEntryLocked(reference Reference) (*heapEntry, error) {
+	entry := h.entries[reference]
+	if entry == nil || entry.vector == nil {
+		return nil, fmt.Errorf("reference %d is not an initialized Vector", reference)
+	}
+	return entry, nil
+}
+
+func (h *Heap) VectorSize(reference Reference) (int32, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return 0, err
+	}
+	return int32(len(entry.vector)), nil
+}
+
+func (h *Heap) VectorElementAt(reference Reference, index int32) (Reference, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return 0, err
+	}
+	if index < 0 || int(index) >= len(entry.vector) {
+		return 0, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "Vector index out of bounds"}
+	}
+	return entry.vector[index], nil
+}
+
+func (h *Heap) VectorAdd(reference, value Reference) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return false, err
+	}
+	entry.vector = append(entry.vector, value)
+	return true, nil
+}
+
+func (h *Heap) VectorSetElementAt(reference, value Reference, index int32) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return err
+	}
+	if index < 0 || int(index) >= len(entry.vector) {
+		return &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "Vector index out of bounds"}
+	}
+	entry.vector[index] = value
+	return nil
+}
+
+func (h *Heap) VectorRemoveElementAt(reference Reference, index int32) (Reference, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return 0, err
+	}
+	if index < 0 || int(index) >= len(entry.vector) {
+		return 0, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "Vector index out of bounds"}
+	}
+	value := entry.vector[index]
+	copy(entry.vector[index:], entry.vector[index+1:])
+	entry.vector = entry.vector[:len(entry.vector)-1]
+	return value, nil
+}
+
+func (h *Heap) VectorRemoveElement(reference, value Reference) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return false, err
+	}
+	for index, candidate := range entry.vector {
+		if candidate == value {
+			copy(entry.vector[index:], entry.vector[index+1:])
+			entry.vector = entry.vector[:len(entry.vector)-1]
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (h *Heap) VectorRemoveAll(reference Reference) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, err := h.vectorEntryLocked(reference)
+	if err != nil {
+		return err
+	}
+	entry.vector = entry.vector[:0]
+	return nil
+}
+
+func (h *Heap) RandomNextInt(reference Reference) (int32, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.randomSource == nil {
+		return 0, fmt.Errorf("reference %d is not an initialized Random", reference)
+	}
+	return int32(uint32(entry.randomSource.Int63())), nil
+}
+
+func (h *Heap) RandomNextIntBounded(reference Reference, bound int32) (int32, error) {
+	if bound <= 0 {
+		return 0, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: "bound must be positive"}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.randomSource == nil {
+		return 0, fmt.Errorf("reference %d is not an initialized Random", reference)
+	}
+	return entry.randomSource.Int31n(bound), nil
+}
+
 func (h *Heap) HashtableGet(table, key Reference) (Reference, error) {
 	if table == 0 || key == 0 {
 		return 0, &JavaException{ClassName: "java/lang/NullPointerException", Message: "Hashtable key is null"}
@@ -129,6 +283,25 @@ func (h *Heap) HashtablePut(table, key, value Reference) (Reference, error) {
 	}
 	previous := entry.hashtable[resolved]
 	entry.hashtable[resolved] = value
+	return previous, nil
+}
+
+func (h *Heap) HashtableRemove(table, key Reference) (Reference, error) {
+	if table == 0 || key == 0 {
+		return 0, &JavaException{ClassName: "java/lang/NullPointerException", Message: "Hashtable key is null"}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[table]
+	if entry == nil || entry.hashtable == nil {
+		return 0, fmt.Errorf("reference %d is not an initialized Hashtable", table)
+	}
+	resolved, err := h.hashtableKeyLocked(key)
+	if err != nil {
+		return 0, err
+	}
+	previous := entry.hashtable[resolved]
+	delete(entry.hashtable, resolved)
 	return previous, nil
 }
 
@@ -313,6 +486,19 @@ func (h *Heap) SkipInputStream(reference Reference, amount int64) (int64, error)
 	}
 	entry.streamPosition += int(amount)
 	return amount, nil
+}
+
+func (h *Heap) AvailableInputStream(reference Reference) (int32, error) {
+	if reference == 0 {
+		return 0, fmt.Errorf("null reference")
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapInputStream || entry.streamClosed {
+		return 0, fmt.Errorf("reference %d is not an open InputStream", reference)
+	}
+	return int32(len(entry.stream) - entry.streamPosition), nil
 }
 
 func (h *Heap) CloseInputStream(reference Reference) error {

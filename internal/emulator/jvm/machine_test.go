@@ -182,6 +182,20 @@ func TestCLDCNativesReturnMIDletPropertyBytes(t *testing.T) {
 	}
 }
 
+func TestCLDCNativesRegisterMIDPBaseConstructors(t *testing.T) {
+	registry := NewCLDCNatives(nil)
+	for _, owner := range []string{
+		"javax/microedition/lcdui/Displayable",
+		"javax/microedition/lcdui/Canvas",
+		"javax/microedition/lcdui/game/GameCanvas",
+	} {
+		constructor, found := registry.lookup(MethodKey{owner, "<init>", "()V"})
+		if !found || constructor == nil {
+			t.Fatalf("missing no-op constructor for %s", owner)
+		}
+	}
+}
+
 func TestHashtableMatchesDistinctIntegerKeysByValue(t *testing.T) {
 	heap := NewHeap()
 	registry := NewCLDCNatives(nil)

@@ -177,6 +177,8 @@ func (i *Interpreter) step(frame *Frame) error {
 		if err == nil && branch {
 			nextPC, err = branchTarget(frame, instruction)
 		}
+	case opcode == 0xc4:
+		err = executeWide(frame, instruction)
 	default:
 		return &UnsupportedOpcodeError{Owner: frame.Class.Name, Method: frame.Method.Name, PC: frame.pc, Opcode: instruction.Opcode, Mnemonic: instruction.Mnemonic}
 	}
@@ -190,6 +192,28 @@ func (i *Interpreter) step(frame *Frame) error {
 		frame.pc = nextPC
 	}
 	return nil
+}
+
+func executeWide(frame *Frame, instruction bytecode.Instruction) error {
+	if len(instruction.Operands) < 3 {
+		return fmt.Errorf("truncated wide instruction")
+	}
+	modified := instruction.Operands[0]
+	index := uint16(instruction.Operands[1])<<8 | uint16(instruction.Operands[2])
+	switch modified {
+	case 0x15, 0x16, 0x19:
+		return load(frame, index, loadKind(modified))
+	case 0x36, 0x37, 0x3a:
+		return store(frame, index, storeKind(modified))
+	case 0x84:
+		if len(instruction.Operands) != 5 {
+			return fmt.Errorf("truncated wide iinc")
+		}
+		amount := int32(int16(uint16(instruction.Operands[3])<<8 | uint16(instruction.Operands[4])))
+		return incrementLocal(frame, index, amount)
+	default:
+		return fmt.Errorf("unsupported wide opcode 0x%02x", modified)
+	}
 }
 
 func load(frame *Frame, index uint16, kind ValueKind) error {
