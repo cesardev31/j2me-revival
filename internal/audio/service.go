@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/j2me-revival/j2me-revival/api"
 	"github.com/j2me-revival/j2me-revival/internal/audio/midi"
@@ -33,7 +34,7 @@ func NewService(sink Sink) (*Service, error) {
 	return &Service{sink: sink}, nil
 }
 
-func (s *Service) Play(ctx context.Context, contentType string, encoded []byte, level int) error {
+func (s *Service) Play(ctx context.Context, contentType string, encoded []byte, level int) (time.Duration, error) {
 	s.mu.Lock()
 	s.attempts++
 	s.mu.Unlock()
@@ -47,7 +48,7 @@ func (s *Service) Play(ctx context.Context, contentType string, encoded []byte, 
 	}
 	if err != nil {
 		s.recordError(err)
-		return err
+		return 0, err
 	}
 	if level < 0 {
 		level = 0
@@ -61,13 +62,18 @@ func (s *Service) Play(ctx context.Context, contentType string, encoded []byte, 
 	s.mu.Unlock()
 	if err := s.sink.Play(ctx, buffer); err != nil {
 		s.recordError(err)
-		return err
+		return 0, err
 	}
 	s.mu.Lock()
 	s.decoded++
 	s.lastError = ""
 	s.mu.Unlock()
-	return nil
+	bytesPerFrame := buffer.Format.Channels * (buffer.Format.BitDepth / 8)
+	if bytesPerFrame <= 0 || buffer.Format.SampleRate <= 0 {
+		return 0, fmt.Errorf("decoded audio has an invalid format")
+	}
+	frames := len(buffer.Samples) / bytesPerFrame
+	return time.Duration(frames) * time.Second / time.Duration(buffer.Format.SampleRate), nil
 }
 
 func (s *Service) Stop(ctx context.Context) error { return s.sink.Stop(ctx) }

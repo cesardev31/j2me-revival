@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	engineaudio "github.com/j2me-revival/j2me-revival/internal/audio"
 )
@@ -22,6 +23,7 @@ type mediaPlayer struct {
 	state       int32
 	level       int
 	listener    Reference
+	generation  uint64
 }
 
 // MediaStore owns Java Player state and delegates only normalized playback to
@@ -92,12 +94,16 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 		}
 		contentType, encoded, level := player.contentType, append([]byte(nil), player.encoded...), player.level
 		media.mu.Unlock()
-		if err := media.service.Play(ctx, contentType, encoded, level); err != nil {
+		duration, err := media.service.Play(ctx, contentType, encoded, level)
+		if err != nil {
 			return NativeResult{}, &JavaException{ClassName: "javax/microedition/media/MediaException", Message: err.Error()}
 		}
 		media.mu.Lock()
 		player.state = playerStarted
+		player.generation++
+		generation := player.generation
 		media.mu.Unlock()
+		media.scheduleCompletion(ctx, receiver, generation, duration)
 		return NativeResult{}, nil
 	}); err != nil {
 		return err
@@ -109,6 +115,7 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 		media.mu.Lock()
 		if player := media.players[receiver]; player != nil && player.state == playerStarted {
 			player.state = playerPrefetched
+			player.generation++
 		}
 		media.mu.Unlock()
 		return NativeResult{}, nil
@@ -170,4 +177,26 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 		media.mu.Unlock()
 		return NativeResult{Value: IntValue(level), HasValue: true}, nil
 	})
+}
+
+func (m *MediaStore) scheduleCompletion(ctx context.Context, reference Reference, generation uint64, duration time.Duration) {
+	go func() {
+		timer := time.NewTimer(duration)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		m.markCompleted(reference, generation)
+	}()
+}
+
+func (m *MediaStore) markCompleted(reference Reference, generation uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	player := m.players[reference]
+	if player != nil && player.state == playerStarted && player.generation == generation {
+		player.state = playerPrefetched
+	}
 }
