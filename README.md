@@ -97,12 +97,28 @@ En Linux puede comprobarse por separado la ruta pública RGBA -> SDL2:
 ```bash
 go run ./cmd/j2me-preview
 go run ./cmd/j2me-preview --duration 5s
+go run ./cmd/j2me-preview --jar "/ruta/al/juego.jar"
 ```
 
-Esta ventana muestra un patrón diagnóstico animado y no pretende simular el
-juego. Su propósito es validar el adaptador de presentación sin acoplar SDL ni
-Flutter al motor. Los píxeles reales del juego se conectarán cuando LCDUI escriba
-en el framebuffer.
+Controles Linux actuales: flechas para dirección, `Enter` o espacio para Fire,
+`F1/Q` y `F2/E` para las teclas suaves, números `0..9`, `*`, `#` y
+`Backspace/Escape` para Clear. `--demo-input` envía Fire automáticamente y está
+destinado únicamente a pruebas de humo.
+
+Sin `--jar`, la ventana muestra un patrón diagnóstico animado. Con `--jar`,
+inicia una sesión MIDlet reanudable, ejecuta slices cooperativos en segundo plano
+y presenta cada framebuffer publicado por `flushGraphics()`. Ya se soportan
+imágenes PNG/JPEG/GIF, imágenes mutables, sprites y primitivas geométricas; texto
+y otras áreas de MIDP siguen incompletas. `audio/midi` se decodifica dentro del
+motor a PCM estéreo S16 de 44,1 kHz y SDL únicamente lo reproduce. El
+sintetizador MIDI inicial usa ondas simples; instrumentos General MIDI y efectos
+más fieles quedan pendientes. SDL continúa siendo un adaptador reemplazable y
+no forma parte del motor.
+
+En Linux, el adaptador usa XWayland automáticamente cuando detecta una sesión
+Wayland con `DISPLAY`, evitando fallos conocidos de plugins `libdecor`. Para
+probar explícitamente el backend nativo puede usarse
+`SDL_VIDEODRIVER=wayland`; cualquier elección explícita tiene prioridad.
 
 ## Configuración
 

@@ -33,6 +33,13 @@ type heapEntry struct {
 	stream           []byte
 	streamPosition   int
 	streamClosed     bool
+	hashtable        map[hashtableKey]Reference
+}
+
+type hashtableKey struct {
+	kind  string
+	text  string
+	value int64
 }
 
 // Heap owns emulated objects behind stable numeric references.
@@ -55,8 +62,90 @@ func (h *Heap) AllocateString(value string) Reference {
 	return h.allocate(&heapEntry{kind: heapString, className: "java/lang/String", fields: make(map[FieldKey]Value), text: value})
 }
 
+func (h *Heap) InitializeString(reference Reference, value string) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return fmt.Errorf("unknown reference %d", reference)
+	}
+	entry.kind = heapString
+	entry.className = "java/lang/String"
+	entry.text = value
+	return nil
+}
+
 func (h *Heap) AllocateClassObject(className string) Reference {
 	return h.allocate(&heapEntry{kind: heapClass, className: "java/lang/Class", representedClass: className, fields: make(map[FieldKey]Value)})
+}
+
+func (h *Heap) InitializeHashtable(reference Reference) error {
+	if reference == 0 {
+		return fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil {
+		return fmt.Errorf("unknown reference %d", reference)
+	}
+	entry.hashtable = make(map[hashtableKey]Reference)
+	return nil
+}
+
+func (h *Heap) HashtableGet(table, key Reference) (Reference, error) {
+	if table == 0 || key == 0 {
+		return 0, &JavaException{ClassName: "java/lang/NullPointerException", Message: "Hashtable key is null"}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry := h.entries[table]
+	if entry == nil || entry.hashtable == nil {
+		return 0, fmt.Errorf("reference %d is not an initialized Hashtable", table)
+	}
+	resolved, err := h.hashtableKeyLocked(key)
+	if err != nil {
+		return 0, err
+	}
+	return entry.hashtable[resolved], nil
+}
+
+func (h *Heap) HashtablePut(table, key, value Reference) (Reference, error) {
+	if table == 0 || key == 0 || value == 0 {
+		return 0, &JavaException{ClassName: "java/lang/NullPointerException", Message: "Hashtable does not accept null keys or values"}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[table]
+	if entry == nil || entry.hashtable == nil {
+		return 0, fmt.Errorf("reference %d is not an initialized Hashtable", table)
+	}
+	resolved, err := h.hashtableKeyLocked(key)
+	if err != nil {
+		return 0, err
+	}
+	previous := entry.hashtable[resolved]
+	entry.hashtable[resolved] = value
+	return previous, nil
+}
+
+func (h *Heap) hashtableKeyLocked(reference Reference) (hashtableKey, error) {
+	entry := h.entries[reference]
+	if entry == nil {
+		return hashtableKey{}, fmt.Errorf("unknown reference %d", reference)
+	}
+	switch entry.className {
+	case "java/lang/String":
+		return hashtableKey{kind: "string", text: entry.text}, nil
+	case "java/lang/Integer":
+		value := entry.fields[FieldKey{Owner: "java/lang/Integer", Name: "value", Descriptor: "I"}]
+		return hashtableKey{kind: "integer", value: int64(int32(value.raw))}, nil
+	default:
+		return hashtableKey{kind: "identity", value: int64(reference)}, nil
+	}
 }
 
 func (h *Heap) AllocateInputStream(className string, data []byte) Reference {
@@ -238,6 +327,22 @@ func (h *Heap) CloseInputStream(reference Reference) error {
 	}
 	entry.streamClosed = true
 	return nil
+}
+
+// RemainingInputStream returns and consumes all unread stream bytes.
+func (h *Heap) RemainingInputStream(reference Reference) ([]byte, error) {
+	if reference == 0 {
+		return nil, fmt.Errorf("null reference")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.entries[reference]
+	if entry == nil || entry.kind != heapInputStream || entry.streamClosed {
+		return nil, fmt.Errorf("reference %d is not an open InputStream", reference)
+	}
+	contents := append([]byte(nil), entry.stream[entry.streamPosition:]...)
+	entry.streamPosition = len(entry.stream)
+	return contents, nil
 }
 
 func (h *Heap) ArrayLength(reference Reference) (int32, error) {

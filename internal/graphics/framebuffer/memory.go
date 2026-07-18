@@ -87,6 +87,81 @@ func (b *Buffer) DrawBitmap(source bitmap.Image, x, y int, clip Rect) {
 	b.mu.Unlock()
 }
 
+// DrawLine paints an inclusive Bresenham segment.
+func (b *Buffer) DrawLine(x1, y1, x2, y2 int, color uint32, clip Rect) {
+	clip = intersect(clip, Rect{0, 0, b.width, b.height})
+	b.mu.Lock()
+	dx, dy := absInt(x2-x1), -absInt(y2-y1)
+	stepX, stepY := -1, -1
+	if x1 < x2 {
+		stepX = 1
+	}
+	if y1 < y2 {
+		stepY = 1
+	}
+	err := dx + dy
+	for {
+		b.paintPixel(x1, y1, color, clip)
+		if x1 == x2 && y1 == y2 {
+			break
+		}
+		double := 2 * err
+		if double >= dy {
+			err += dy
+			x1 += stepX
+		}
+		if double <= dx {
+			err += dx
+			y1 += stepY
+		}
+	}
+	b.sequence++
+	b.mu.Unlock()
+}
+
+func (b *Buffer) DrawRect(x, y, width, height int, color uint32, clip Rect) {
+	if width < 0 || height < 0 {
+		return
+	}
+	b.DrawLine(x, y, x+width, y, color, clip)
+	b.DrawLine(x, y+height, x+width, y+height, color, clip)
+	b.DrawLine(x, y, x, y+height, color, clip)
+	b.DrawLine(x+width, y, x+width, y+height, color, clip)
+}
+
+// FillTriangle rasterizes a solid triangle using edge functions.
+func (b *Buffer) FillTriangle(x1, y1, x2, y2, x3, y3 int, color uint32, clip Rect) {
+	area := intersect(clip, Rect{0, 0, b.width, b.height}, Rect{X: min(x1, min(x2, x3)), Y: min(y1, min(y2, y3)), Width: max(x1, max(x2, x3)) - min(x1, min(x2, x3)) + 1, Height: max(y1, max(y2, y3)) - min(y1, min(y2, y3)) + 1})
+	b.mu.Lock()
+	orientation := edge(x1, y1, x2, y2, x3, y3)
+	for y := area.Y; y < area.Y+area.Height; y++ {
+		for x := area.X; x < area.X+area.Width; x++ {
+			a, c, d := edge(x1, y1, x2, y2, x, y), edge(x2, y2, x3, y3, x, y), edge(x3, y3, x1, y1, x, y)
+			if (orientation >= 0 && a >= 0 && c >= 0 && d >= 0) || (orientation < 0 && a <= 0 && c <= 0 && d <= 0) {
+				b.paintPixel(x, y, color, clip)
+			}
+		}
+	}
+	b.sequence++
+	b.mu.Unlock()
+}
+
+func (b *Buffer) paintPixel(x, y int, color uint32, clip Rect) {
+	if x < clip.X || y < clip.Y || x >= clip.X+clip.Width || y >= clip.Y+clip.Height {
+		return
+	}
+	offset := (y*b.width + x) * 4
+	b.pixels[offset], b.pixels[offset+1], b.pixels[offset+2], b.pixels[offset+3] = byte(color>>16), byte(color>>8), byte(color), 0xff
+}
+
+func edge(x1, y1, x2, y2, x, y int) int { return (x-x1)*(y2-y1) - (y-y1)*(x2-x1) }
+func absInt(value int) int {
+	if value < 0 {
+		return -value
+	}
+	return value
+}
+
 func intersect(rectangles ...Rect) Rect {
 	if len(rectangles) == 0 {
 		return Rect{}

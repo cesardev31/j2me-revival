@@ -5,15 +5,19 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/j2me-revival/j2me-revival/api"
 	"github.com/j2me-revival/j2me-revival/internal/graphics/framebuffer"
 )
 
+// FramePublisher receives immutable snapshots at Java ME presentation points.
+type FramePublisher interface{ Publish(api.Frame) }
+
 type graphicsContext struct {
-	target      *framebuffer.Buffer
-	color       uint32
-	clip        framebuffer.Rect
-	translateX  int
-	translateY  int
+	target     *framebuffer.Buffer
+	color      uint32
+	clip       framebuffer.Rect
+	translateX int
+	translateY int
 }
 
 // GraphicsStore owns mutable Java ME drawing state while the framebuffer owns
@@ -50,13 +54,35 @@ func (s *GraphicsStore) with(reference Reference, action func(*graphicsContext) 
 }
 
 // RegisterLCDUIGraphicsNatives installs the first real screen drawing path.
-func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, graphics *GraphicsStore, screen *framebuffer.Buffer) error {
+func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, graphics *GraphicsStore, screen *framebuffer.Buffer, publishers ...FramePublisher) error {
 	if registry == nil || images == nil || graphics == nil || screen == nil {
 		return fmt.Errorf("LCDUI graphics dependencies are required")
 	}
 	register := func(key MethodKey, method NativeMethod) error { return registry.Register(key, method) }
 	if err := register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "getGraphics", "()Ljavax/microedition/lcdui/Graphics;"}, func(_ context.Context, machine *Machine, _ Reference, _ []Value) (NativeResult, error) {
 		reference, err := graphics.create(machine.Heap, screen)
+		return NativeResult{Value: ReferenceValue(reference), HasValue: err == nil}, err
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "flushGraphics", "()V"}, func(_ context.Context, _ *Machine, _ Reference, _ []Value) (NativeResult, error) {
+		if len(publishers) > 0 && publishers[0] != nil {
+			frame, err := screen.Snapshot()
+			if err != nil {
+				return NativeResult{}, err
+			}
+			publishers[0].Publish(frame)
+		}
+		return NativeResult{}, nil
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Image", "getGraphics", "()Ljavax/microedition/lcdui/Graphics;"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		surface, mutable := images.surface(receiver)
+		if !mutable {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalStateException", Message: "image is immutable"}
+		}
+		reference, err := graphics.create(machine.Heap, surface)
 		return NativeResult{Value: ReferenceValue(reference), HasValue: err == nil}, err
 	}); err != nil {
 		return err
@@ -105,7 +131,10 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 	} {
 		name, dimension := name, dimension
 		if err := register(MethodKey{"javax/microedition/lcdui/Graphics", name, "()I"}, func(_ context.Context, _ *Machine, receiver Reference, _ []Value) (result NativeResult, err error) {
-			err = graphics.with(receiver, func(state *graphicsContext) error { result = NativeResult{Value: IntValue(int32(dimension(state))), HasValue: true}; return nil })
+			err = graphics.with(receiver, func(state *graphicsContext) error {
+				result = NativeResult{Value: IntValue(int32(dimension(state))), HasValue: true}
+				return nil
+			})
 			return result, err
 		}); err != nil {
 			return err
@@ -127,7 +156,57 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 	}); err != nil {
 		return err
 	}
-	return register(MethodKey{"javax/microedition/lcdui/Graphics", "drawImage", "(Ljavax/microedition/lcdui/Image;III)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "drawLine", "(IIII)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		x1, y1, x2, y2 := fourInts(arguments)
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.target.DrawLine(x1+state.translateX, y1+state.translateY, x2+state.translateX, y2+state.translateY, state.color, state.clip)
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "drawRect", "(IIII)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		x, y, width, height := fourInts(arguments)
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.target.DrawRect(x+state.translateX, y+state.translateY, width, height, state.color, state.clip)
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	for _, method := range []MethodKey{
+		{"javax/microedition/lcdui/Graphics", "fillRoundRect", "(IIIIII)V"},
+		{"javax/microedition/lcdui/Graphics", "drawRoundRect", "(IIIIII)V"},
+	} {
+		method := method
+		if err := register(method, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+			x, y, width, height := fourInts(arguments)
+			return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+				if method.Name == "fillRoundRect" {
+					state.target.FillRect(x+state.translateX, y+state.translateY, width, height, state.color, state.clip)
+				} else {
+					state.target.DrawRect(x+state.translateX, y+state.translateY, width, height, state.color, state.clip)
+				}
+				return nil
+			})
+		}); err != nil {
+			return err
+		}
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "fillTriangle", "(IIIIII)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		values := [6]int{}
+		for index := range values {
+			value, _ := arguments[index].Int32()
+			values[index] = int(value)
+		}
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			state.target.FillTriangle(values[0]+state.translateX, values[1]+state.translateY, values[2]+state.translateX, values[3]+state.translateY, values[4]+state.translateX, values[5]+state.translateY, state.color, state.clip)
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "drawImage", "(Ljavax/microedition/lcdui/Image;III)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		imageReference, _ := arguments[0].Reference()
 		image, err := images.Get(imageReference)
 		if err != nil {
@@ -139,6 +218,32 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
 			drawX, drawY := anchored(int(x), int(y), image.Width(), image.Height(), int(anchor))
 			state.target.DrawBitmap(image, drawX+state.translateX, drawY+state.translateY, state.clip)
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	return register(MethodKey{"javax/microedition/lcdui/Graphics", "drawRegion", "(Ljavax/microedition/lcdui/Image;IIIIIIII)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		imageReference, _ := arguments[0].Reference()
+		image, err := images.Get(imageReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		sourceX, _ := arguments[1].Int32()
+		sourceY, _ := arguments[2].Int32()
+		width, _ := arguments[3].Int32()
+		height, _ := arguments[4].Int32()
+		transform, _ := arguments[5].Int32()
+		x, _ := arguments[6].Int32()
+		y, _ := arguments[7].Int32()
+		anchor, _ := arguments[8].Int32()
+		region, err := image.Region(int(sourceX), int(sourceY), int(width), int(height), int(transform))
+		if err != nil {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: err.Error()}
+		}
+		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
+			drawX, drawY := anchored(int(x), int(y), region.Width(), region.Height(), int(anchor))
+			state.target.DrawBitmap(region, drawX+state.translateX, drawY+state.translateY, state.clip)
 			return nil
 		})
 	})

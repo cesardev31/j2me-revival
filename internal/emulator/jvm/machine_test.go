@@ -65,6 +65,29 @@ func TestMachineAllocatesAndUsesPrimitiveArray(t *testing.T) {
 	}
 }
 
+func TestMachineAllocatesMultidimensionalArray(t *testing.T) {
+	pool := classfile.ConstantPool{{},
+		{Tag: classfile.ConstantUTF8, Text: "[[I"},
+		{Tag: classfile.ConstantClass, First: 1},
+	}
+	class := &classfile.Class{Name: "A", Pool: pool}
+	method := classfile.Member{Name: "array", Descriptor: "()I", Code: &classfile.Code{MaxStack: 2, Bytecode: []byte{
+		0x05, 0x06, 0xc5, 0x00, 0x02, 0x02, // int[2][3]
+		0x03, 0x32, 0xbe, 0xac, // return array[0].length
+	}}}
+	class.Methods = []classfile.Member{method}
+	machine := NewMachine(mapLoader{"A": class}, nil, nil)
+
+	result, err := machine.Execute(context.Background(), class, &class.Methods[0], nil, 30)
+	if err != nil {
+		t.Fatalf("Execute returned an error: %v", err)
+	}
+	value, err := result.Value.Int32()
+	if err != nil || value != 3 {
+		t.Fatalf("inner array length = %d, %v; want 3", value, err)
+	}
+}
+
 func TestMachineInitializesClassBeforeStaticRead(t *testing.T) {
 	class := &classfile.Class{Name: "A", Pool: fieldPool("A", "value", "I")}
 	initializer := classfile.Member{Name: "<clinit>", Descriptor: "()V", Code: &classfile.Code{MaxStack: 1, Bytecode: []byte{0x10, 0x07, 0xb3, 0x00, 0x06, 0xb1}}}
@@ -79,6 +102,29 @@ func TestMachineInitializesClassBeforeStaticRead(t *testing.T) {
 	value, err := result.Value.Int32()
 	if err != nil || value != 7 {
 		t.Fatalf("result = %d, %v; want initialized value 7", value, err)
+	}
+}
+
+func TestMachineExecutionResumesCallStackAfterBudget(t *testing.T) {
+	class := &classfile.Class{Name: "A"}
+	method := classfile.Member{Name: "value", Descriptor: "()I", Code: &classfile.Code{MaxStack: 1, Bytecode: []byte{0x10, 0x2a, 0xac}}}
+	class.Methods = []classfile.Member{method}
+	machine := NewMachine(mapLoader{"A": class}, nil, nil)
+	execution, err := machine.Start(context.Background(), class, &class.Methods[0], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := execution.Run(context.Background(), 2)
+	if err != nil || first.Reason != StopBudgetExhausted {
+		t.Fatalf("first slice = %+v, pc=%d, %v", first, execution.frames[len(execution.frames)-1].pc, err)
+	}
+	second, err := execution.Run(context.Background(), 1)
+	if err != nil || second.Reason != StopReturned {
+		t.Fatalf("second slice = %+v, pc=%d, %v", second, execution.frames[len(execution.frames)-1].pc, err)
+	}
+	value, err := second.Value.Int32()
+	if err != nil || value != 42 {
+		t.Fatalf("resumed value = %d, %v", value, err)
 	}
 }
 
@@ -133,6 +179,36 @@ func TestCLDCNativesReturnMIDletPropertyBytes(t *testing.T) {
 	got, err := heap.ByteArray(bytesRef)
 	if err != nil || string(got) != "1.0.2" {
 		t.Fatalf("bytes = %q, %v; want 1.0.2", got, err)
+	}
+}
+
+func TestHashtableMatchesDistinctIntegerKeysByValue(t *testing.T) {
+	heap := NewHeap()
+	registry := NewCLDCNatives(nil)
+	machine := NewMachine(mapLoader{}, heap, registry)
+	table, _ := heap.AllocateObject("java/util/Hashtable")
+	firstKey, _ := heap.AllocateObject("java/lang/Integer")
+	secondKey, _ := heap.AllocateObject("java/lang/Integer")
+	value, _ := heap.AllocateObject("java/lang/Object")
+	integerField := FieldKey{Owner: "java/lang/Integer", Name: "value", Descriptor: "I"}
+	_ = heap.PutField(firstKey, integerField, IntValue(42))
+	_ = heap.PutField(secondKey, integerField, IntValue(42))
+	constructor, _ := registry.lookup(MethodKey{"java/util/Hashtable", "<init>", "()V"})
+	put, _ := registry.lookup(MethodKey{"java/util/Hashtable", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"})
+	get, _ := registry.lookup(MethodKey{"java/util/Hashtable", "get", "(Ljava/lang/Object;)Ljava/lang/Object;"})
+	if _, err := constructor(context.Background(), machine, table, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := put(context.Background(), machine, table, []Value{ReferenceValue(firstKey), ReferenceValue(value)}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := get(context.Background(), machine, table, []Value{ReferenceValue(secondKey)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := result.Value.Reference()
+	if got != value {
+		t.Fatalf("Hashtable.get returned %d; want %d", got, value)
 	}
 }
 

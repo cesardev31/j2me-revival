@@ -69,6 +69,26 @@ func TestInterpreterHandlesLongCategoryTwoValues(t *testing.T) {
 	}
 }
 
+func TestInterpreterExecutesDupXInstructions(t *testing.T) {
+	tests := []struct {
+		name     string
+		bytecode []byte
+		want     int32
+	}{
+		{"dup_x1", []byte{0x04, 0x05, 0x5a, 0x60, 0x60, 0xac}, 5},
+		{"dup_x2", []byte{0x04, 0x05, 0x06, 0x5b, 0x60, 0x60, 0x60, 0xac}, 9},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			frame := newTestFrame(t, test.bytecode, 4, 0)
+			if _, err := NewInterpreter().Execute(context.Background(), frame, 20); err != nil {
+				t.Fatal(err)
+			}
+			assertIntResult(t, frame, test.want)
+		})
+	}
+}
+
 func TestInterpreterBranchesOnNull(t *testing.T) {
 	// null == null, so return 1.
 	code := []byte{0x01, 0xc6, 0x00, 0x05, 0x03, 0xac, 0x04, 0xac}

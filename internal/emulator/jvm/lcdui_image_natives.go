@@ -6,33 +6,59 @@ import (
 	"sync"
 
 	"github.com/j2me-revival/j2me-revival/internal/graphics/bitmap"
+	"github.com/j2me-revival/j2me-revival/internal/graphics/framebuffer"
 )
+
+type storedImage struct {
+	bitmap  bitmap.Image
+	surface *framebuffer.Buffer
+}
 
 // ImageStore binds Java Image references to UI-independent RGBA bitmaps.
 type ImageStore struct {
 	mu     sync.RWMutex
-	images map[Reference]bitmap.Image
+	images map[Reference]storedImage
 }
 
 func NewImageStore() *ImageStore {
-	return &ImageStore{images: make(map[Reference]bitmap.Image)}
+	return &ImageStore{images: make(map[Reference]storedImage)}
 }
 
 func (s *ImageStore) bind(reference Reference, image bitmap.Image) {
 	s.mu.Lock()
-	s.images[reference] = image
+	s.images[reference] = storedImage{bitmap: image}
+	s.mu.Unlock()
+}
+
+func (s *ImageStore) bindSurface(reference Reference, surface *framebuffer.Buffer) {
+	s.mu.Lock()
+	s.images[reference] = storedImage{surface: surface}
 	s.mu.Unlock()
 }
 
 // Get returns the immutable bitmap associated with a Java Image.
 func (s *ImageStore) Get(reference Reference) (bitmap.Image, error) {
 	s.mu.RLock()
-	image, found := s.images[reference]
+	stored, found := s.images[reference]
 	s.mu.RUnlock()
 	if !found {
 		return bitmap.Image{}, fmt.Errorf("unknown LCDUI Image reference %d", reference)
 	}
-	return image, nil
+	if stored.surface == nil {
+		return stored.bitmap, nil
+	}
+	frame, err := stored.surface.Snapshot()
+	if err != nil {
+		return bitmap.Image{}, err
+	}
+	return bitmap.FromRGBA(frame.Pixels, frame.Width, frame.Height, frame.Stride)
+}
+
+func (s *ImageStore) surface(reference Reference) (*framebuffer.Buffer, bool) {
+	s.mu.RLock()
+	stored, found := s.images[reference]
+	s.mu.RUnlock()
+	return stored.surface, found && stored.surface != nil
 }
 
 // RegisterLCDUIImageNatives installs the image creation subset independently
@@ -65,6 +91,49 @@ func RegisterLCDUIImageNatives(registry *NativeRegistry, images *ImageStore) err
 			return NativeResult{}, err
 		}
 		images.bind(reference, image)
+		return NativeResult{Value: ReferenceValue(reference), HasValue: true}, nil
+	}); err != nil {
+		return err
+	}
+	if err := registry.Register(MethodKey{"javax/microedition/lcdui/Image", "createImage", "([BII)Ljavax/microedition/lcdui/Image;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		reference, err := arguments[0].Reference()
+		if err != nil || reference == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "encoded image is null"}
+		}
+		contents, err := machine.Heap.ByteArray(reference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		offset, _ := arguments[1].Int32()
+		length, _ := arguments[2].Int32()
+		if offset < 0 || length < 0 || int64(offset)+int64(length) > int64(len(contents)) {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/ArrayIndexOutOfBoundsException", Message: "invalid encoded image range"}
+		}
+		image, err := bitmap.Decode(contents[offset : offset+length])
+		if err != nil {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: err.Error()}
+		}
+		imageReference, err := machine.Heap.AllocateObject("javax/microedition/lcdui/Image")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		images.bind(imageReference, image)
+		return NativeResult{Value: ReferenceValue(imageReference), HasValue: true}, nil
+	}); err != nil {
+		return err
+	}
+	if err := registry.Register(MethodKey{"javax/microedition/lcdui/Image", "createImage", "(II)Ljavax/microedition/lcdui/Image;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		width, _ := arguments[0].Int32()
+		height, _ := arguments[1].Int32()
+		surface, err := framebuffer.New(int(width), int(height))
+		if err != nil {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalArgumentException", Message: err.Error()}
+		}
+		reference, err := machine.Heap.AllocateObject("javax/microedition/lcdui/Image")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		images.bindSurface(reference, surface)
 		return NativeResult{Value: ReferenceValue(reference), HasValue: true}, nil
 	}); err != nil {
 		return err

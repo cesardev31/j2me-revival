@@ -1,0 +1,340 @@
+package bootstrap
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+
+	"github.com/j2me-revival/j2me-revival/api"
+	jararchive "github.com/j2me-revival/j2me-revival/internal/archive/jar"
+	engineaudio "github.com/j2me-revival/j2me-revival/internal/audio"
+	"github.com/j2me-revival/j2me-revival/internal/emulator/classfile"
+	"github.com/j2me-revival/j2me-revival/internal/emulator/classloader"
+	"github.com/j2me-revival/j2me-revival/internal/emulator/jvm"
+	"github.com/j2me-revival/j2me-revival/internal/graphics/framebuffer"
+	"github.com/j2me-revival/j2me-revival/internal/storage"
+	filesystemstore "github.com/j2me-revival/j2me-revival/internal/storage/filesystem"
+	rmsstore "github.com/j2me-revival/j2me-revival/internal/storage/rms"
+)
+
+type realClock struct{}
+
+func (realClock) NowMillis() int64 { return time.Now().UnixMilli() }
+func (realClock) Sleep(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type latestFrames struct{ channel chan api.Frame }
+
+func newLatestFrames() *latestFrames { return &latestFrames{channel: make(chan api.Frame, 1)} }
+func (p *latestFrames) Publish(frame api.Frame) {
+	select {
+	case p.channel <- frame:
+		return
+	default:
+	}
+	select {
+	case <-p.channel:
+	default:
+	}
+	select {
+	case p.channel <- frame:
+	default:
+	}
+}
+
+// Session is one isolated, resumable MIDlet runtime.
+type Session struct {
+	Name                    string
+	ConstructorInstructions uint64
+	StartInstructions       uint64
+	PendingRunnables        int
+
+	file      *os.File
+	machine   *jvm.Machine
+	loader    *classloader.ArchiveLoader
+	receiver  jvm.Reference
+	execution *jvm.Execution
+	screen    *framebuffer.Buffer
+	frames    *latestFrames
+	inputs    chan inputEvent
+	audio     *engineaudio.Service
+}
+
+type inputEvent struct {
+	key     api.VirtualKey
+	pressed bool
+}
+
+// OpenSession constructs the MIDlet and starts startApp without owning a UI.
+func OpenSession(ctx context.Context, filename string, lifecycleBudget uint64, audioSinks ...engineaudio.Sink) (*Session, error) {
+	storageBackend, err := defaultStorageBackend()
+	if err != nil {
+		return nil, err
+	}
+	return openSession(ctx, filename, lifecycleBudget, storageBackend, audioSinks...)
+}
+
+func openSession(ctx context.Context, filename string, lifecycleBudget uint64, storageBackend storage.Store, audioSinks ...engineaudio.Sink) (*Session, error) {
+	if lifecycleBudget == 0 {
+		return nil, fmt.Errorf("lifecycle budget must be positive")
+	}
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("open JAR: %w", err)
+	}
+	fail := func(err error) (*Session, error) { _ = file.Close(); return nil, err }
+	info, err := file.Stat()
+	if err != nil {
+		return fail(fmt.Errorf("stat JAR: %w", err))
+	}
+	inspector := jararchive.NewInspector()
+	metadata, err := inspector.Inspect(ctx, file, info.Size())
+	if err != nil {
+		return fail(err)
+	}
+	loader := classloader.NewArchiveLoader(inspector, file, info.Size())
+	class, err := loader.Load(ctx, metadata.MIDletClass)
+	if err != nil {
+		return fail(err)
+	}
+	constructor, found := class.FindMethod("<init>", "()V")
+	if !found {
+		return fail(fmt.Errorf("%s has no default constructor", class.Name))
+	}
+	heap := jvm.NewHeap()
+	receiver, err := heap.AllocateObject(class.Name)
+	if err != nil {
+		return fail(err)
+	}
+	properties := map[string]string{"MIDlet-Name": metadata.Name, "MIDlet-Vendor": metadata.Vendor, "MIDlet-Version": metadata.Version}
+	natives := jvm.NewCLDCNativesWithClock(properties, realClock{})
+	if err := jvm.RegisterResourceNatives(natives, jararchive.NewResourceProvider(inspector, file, info.Size())); err != nil {
+		return fail(err)
+	}
+	rmsService, err := rmsstore.New(storageBackend, metadata.Vendor+":"+metadata.Name)
+	if err != nil {
+		return fail(err)
+	}
+	if err := jvm.RegisterRMSNatives(natives, rmsService); err != nil {
+		return fail(err)
+	}
+	var audioSink engineaudio.Sink = engineaudio.DiscardSink{}
+	if len(audioSinks) > 0 && audioSinks[0] != nil {
+		audioSink = audioSinks[0]
+	}
+	audioService, err := engineaudio.NewService(audioSink)
+	if err != nil {
+		return fail(err)
+	}
+	media, err := jvm.NewMediaStore(audioService)
+	if err != nil {
+		return fail(err)
+	}
+	if err := jvm.RegisterMediaNatives(natives, media); err != nil {
+		return fail(err)
+	}
+	images := jvm.NewImageStore()
+	if err := jvm.RegisterLCDUIImageNatives(natives, images); err != nil {
+		return fail(err)
+	}
+	screen, err := framebuffer.New(240, 320)
+	if err != nil {
+		return fail(err)
+	}
+	frames := newLatestFrames()
+	if err := jvm.RegisterLCDUIGraphicsNatives(natives, images, jvm.NewGraphicsStore(), screen, frames); err != nil {
+		return fail(err)
+	}
+	machine := jvm.NewMachine(loader, heap, natives)
+	constructorResult, err := machine.Execute(ctx, class, constructor, []jvm.Value{jvm.ReferenceValue(receiver)}, lifecycleBudget)
+	if err != nil {
+		return fail(err)
+	}
+	if constructorResult.Reason != jvm.StopReturned {
+		return fail(fmt.Errorf("constructor exceeded %d instructions", lifecycleBudget))
+	}
+	startApp, found := class.FindMethod("startApp", "()V")
+	if !found {
+		return fail(fmt.Errorf("%s has no startApp()V", class.Name))
+	}
+	startResult, err := machine.Execute(ctx, class, startApp, []jvm.Value{jvm.ReferenceValue(receiver)}, lifecycleBudget)
+	if err != nil {
+		return fail(err)
+	}
+	if startResult.Reason != jvm.StopReturned {
+		return fail(fmt.Errorf("startApp exceeded %d instructions", lifecycleBudget))
+	}
+	pendingRunnables := machine.PendingRunnableCount()
+	runnable, ok := machine.DequeueRunnable()
+	if !ok {
+		return fail(fmt.Errorf("MIDlet did not schedule a Runnable"))
+	}
+	runnableClassName, err := heap.ClassName(runnable)
+	if err != nil {
+		return fail(err)
+	}
+	runnableClass, err := loader.Load(ctx, runnableClassName)
+	if err != nil {
+		return fail(err)
+	}
+	runMethod, found := runnableClass.FindMethod("run", "()V")
+	if !found {
+		return fail(fmt.Errorf("scheduled %s has no run()V", runnableClassName))
+	}
+	execution, err := machine.Start(ctx, runnableClass, runMethod, []jvm.Value{jvm.ReferenceValue(runnable)})
+	if err != nil {
+		return fail(err)
+	}
+	return &Session{Name: metadata.Name, ConstructorInstructions: constructorResult.Instructions, StartInstructions: startResult.Instructions, PendingRunnables: pendingRunnables, file: file, machine: machine, loader: loader, receiver: runnable, execution: execution, screen: screen, frames: frames, inputs: make(chan inputEvent, 32), audio: audioService}, nil
+}
+
+func defaultStorageBackend() (storage.Store, error) {
+	root := os.Getenv("J2ME_REVIVAL_DATA_DIR")
+	if root == "" {
+		configRoot, err := os.UserConfigDir()
+		if err != nil {
+			return nil, fmt.Errorf("resolve emulator data directory: %w", err)
+		}
+		root = filepath.Join(configRoot, "j2me-revival", "data")
+	}
+	backend, err := filesystemstore.New(root)
+	if err != nil {
+		return nil, fmt.Errorf("configure persistent storage: %w", err)
+	}
+	return backend, nil
+}
+
+// RunSlice advances the current Runnable without resetting its call stack.
+func (s *Session) RunSlice(ctx context.Context, budget uint64) (jvm.MachineResult, error) {
+	return s.execution.Run(ctx, budget)
+}
+
+// Run keeps yielding cooperatively until completion, cancellation, or error.
+func (s *Session) Run(ctx context.Context, sliceBudget uint64) error {
+	for {
+		select {
+		case input := <-s.inputs:
+			if err := s.dispatchInput(ctx, input, sliceBudget); err != nil {
+				return err
+			}
+		default:
+		}
+		result, err := s.RunSlice(ctx, sliceBudget)
+		if err != nil {
+			return err
+		}
+		if result.Reason == jvm.StopReturned {
+			return nil
+		}
+		runtime.Gosched()
+	}
+}
+
+func (s *Session) PressKey(key api.VirtualKey) error {
+	return s.enqueueInput(inputEvent{key: key, pressed: true})
+}
+func (s *Session) ReleaseKey(key api.VirtualKey) error { return s.enqueueInput(inputEvent{key: key}) }
+
+func (s *Session) enqueueInput(input inputEvent) error {
+	if _, ok := javaKeyCode(input.key); !ok {
+		return fmt.Errorf("unsupported virtual key %d", input.key)
+	}
+	select {
+	case s.inputs <- input:
+		return nil
+	default:
+		return fmt.Errorf("input queue is full")
+	}
+}
+
+func (s *Session) dispatchInput(ctx context.Context, input inputEvent, budget uint64) error {
+	name := "keyReleased"
+	if input.pressed {
+		name = "keyPressed"
+	}
+	class, method, err := resolveApplicationMethod(ctx, s.loader, s.receiver, s.machine.Heap, name, "(I)V")
+	if err != nil {
+		return err
+	}
+	code, _ := javaKeyCode(input.key)
+	execution, err := s.machine.Start(ctx, class, method, []jvm.Value{jvm.ReferenceValue(s.receiver), jvm.IntValue(code)})
+	if err != nil {
+		return err
+	}
+	for {
+		result, err := execution.Run(ctx, budget)
+		if err != nil {
+			return err
+		}
+		if result.Reason == jvm.StopReturned {
+			return nil
+		}
+	}
+}
+
+func resolveApplicationMethod(ctx context.Context, loader *classloader.ArchiveLoader, receiver jvm.Reference, heap *jvm.Heap, name, descriptor string) (*classfile.Class, *classfile.Member, error) {
+	className, err := heap.ClassName(receiver)
+	if err != nil {
+		return nil, nil, err
+	}
+	for className != "" && className[:min(len(className), 5)] != "java/" && className[:min(len(className), 6)] != "javax/" {
+		class, err := loader.Load(ctx, className)
+		if err != nil {
+			return nil, nil, err
+		}
+		if method, found := class.FindMethod(name, descriptor); found {
+			return class, method, nil
+		}
+		className = class.SuperName
+	}
+	return nil, nil, fmt.Errorf("input handler %s%s not found", name, descriptor)
+}
+
+func javaKeyCode(key api.VirtualKey) (int32, bool) {
+	switch key {
+	case api.Key0, api.Key1, api.Key2, api.Key3, api.Key4, api.Key5, api.Key6, api.Key7, api.Key8, api.Key9:
+		return int32('0') + int32(key-api.Key0), true
+	case api.KeyStar:
+		return '*', true
+	case api.KeyPound:
+		return '#', true
+	case api.KeyUp:
+		return -1, true
+	case api.KeyDown:
+		return -2, true
+	case api.KeyLeft:
+		return -3, true
+	case api.KeyRight:
+		return -4, true
+	case api.KeyFire:
+		return -5, true
+	case api.KeySoft1:
+		return -6, true
+	case api.KeySoft2:
+		return -7, true
+	case api.KeyClear:
+		return -8, true
+	default:
+		return 0, false
+	}
+}
+
+// Frames emits the newest completed framebuffer without blocking emulation.
+func (s *Session) Frames() <-chan api.Frame { return s.frames.channel }
+
+func (s *Session) Snapshot() (api.Frame, error) { return s.screen.Snapshot() }
+
+func (s *Session) AudioStats() (uint64, uint64, string) { return s.audio.Stats() }
+
+func (s *Session) Close() error { return s.file.Close() }

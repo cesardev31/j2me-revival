@@ -76,6 +76,15 @@ type MachineResult struct {
 	HasValue     bool
 }
 
+// Execution preserves a JVM call stack between cooperative instruction slices.
+// It is owned by one scheduler goroutine at a time.
+type Execution struct {
+	machine  *Machine
+	frames   []*Frame
+	finished bool
+	result   MachineResult
+}
+
 // MissingMethodError is a linkage boundary that can be satisfied by either an
 // application class or a registered host implementation.
 type MissingMethodError struct {
@@ -109,24 +118,48 @@ func NewMachine(loader classloader.Loader, heap *Heap, natives *NativeRegistry) 
 	return &Machine{Loader: loader, Heap: heap, Natives: natives, interpreter: NewInterpreter(), statics: make(map[FieldKey]Value), initialized: make(map[string]classInitialization)}
 }
 
-// Execute starts a Java method and runs its complete call stack for one budget.
-func (m *Machine) Execute(ctx context.Context, class *classfile.Class, method *classfile.Member, arguments []Value, budget uint64) (MachineResult, error) {
+// Start creates a resumable method execution.
+func (m *Machine) Start(ctx context.Context, class *classfile.Class, method *classfile.Member, arguments []Value) (*Execution, error) {
 	if m.Loader == nil || m.Heap == nil || m.Natives == nil {
-		return MachineResult{}, fmt.Errorf("machine dependencies are not configured")
-	}
-	if budget == 0 {
-		return MachineResult{}, fmt.Errorf("instruction budget must be positive")
+		return nil, fmt.Errorf("machine dependencies are not configured")
 	}
 	initial, err := NewFrame(class, method, arguments)
 	if err != nil {
-		return MachineResult{}, err
+		return nil, err
 	}
 	frames := []*Frame{initial}
 	if method.Name != "<clinit>" {
 		if _, err := m.ensureInitialized(ctx, class.Name, &frames); err != nil {
-			return MachineResult{}, err
+			return nil, err
 		}
 	}
+	return &Execution{machine: m, frames: frames}, nil
+}
+
+// Execute starts a Java method and runs one bounded slice. Use Start directly
+// when the caller needs to resume after StopBudgetExhausted.
+func (m *Machine) Execute(ctx context.Context, class *classfile.Class, method *classfile.Member, arguments []Value, budget uint64) (MachineResult, error) {
+	execution, err := m.Start(ctx, class, method, arguments)
+	if err != nil {
+		return MachineResult{}, err
+	}
+	return execution.Run(ctx, budget)
+}
+
+// Run advances an existing call stack by at most budget instructions.
+func (e *Execution) Run(ctx context.Context, budget uint64) (MachineResult, error) {
+	if e == nil || e.machine == nil {
+		return MachineResult{}, fmt.Errorf("valid execution is required")
+	}
+	if budget == 0 {
+		return MachineResult{}, fmt.Errorf("instruction budget must be positive")
+	}
+	if e.finished {
+		return e.result, nil
+	}
+	m := e.machine
+	frames := e.frames
+	defer func() { e.frames = frames }()
 	for executed := uint64(0); executed < budget; executed++ {
 		if err := ctx.Err(); err != nil {
 			return MachineResult{Instructions: executed, Depth: len(frames)}, err
@@ -160,7 +193,9 @@ func (m *Machine) Execute(ctx context.Context, class *classfile.Class, method *c
 				m.initMu.Unlock()
 			}
 			if len(frames) == 0 {
-				return MachineResult{Reason: StopReturned, Instructions: executed + 1, Value: completed.result, HasValue: completed.hasResult}, nil
+				e.finished = true
+				e.result = MachineResult{Reason: StopReturned, Instructions: executed + 1, Value: completed.result, HasValue: completed.hasResult}
+				return e.result, nil
 			}
 			if completed.hasResult {
 				if err := frames[len(frames)-1].push(completed.result); err != nil {
@@ -212,7 +247,7 @@ func (m *Machine) handleJavaException(ctx context.Context, frame *Frame, failure
 }
 
 func isRuntimeOpcode(opcode byte) bool {
-	return opcode == 0x12 || opcode == 0x13 || opcode == 0x14 || opcode >= 0x2e && opcode <= 0x35 || opcode >= 0x4f && opcode <= 0x56 || opcode >= 0xb2 && opcode <= 0xb9 || opcode >= 0xbb && opcode <= 0xbe || opcode == 0xc0 || opcode == 0xc1
+	return opcode == 0x12 || opcode == 0x13 || opcode == 0x14 || opcode >= 0x2e && opcode <= 0x35 || opcode >= 0x4f && opcode <= 0x56 || opcode >= 0xb2 && opcode <= 0xb9 || opcode >= 0xbb && opcode <= 0xbe || opcode == 0xc0 || opcode == 0xc1 || opcode == 0xc5
 }
 
 func (m *Machine) executeRuntime(ctx context.Context, frames *[]*Frame, frame *Frame, instruction bytecode.Instruction) error {
@@ -255,8 +290,74 @@ func (m *Machine) executeRuntime(ctx context.Context, frames *[]*Frame, frame *F
 		return m.executeArray(frame, instruction, index)
 	case 0xc0, 0xc1:
 		return m.executeTypeCheck(ctx, frame, instruction, index)
+	case 0xc5:
+		return m.executeMultiArray(frame, instruction, index)
 	}
 	return nil
+}
+
+func (m *Machine) executeMultiArray(frame *Frame, instruction bytecode.Instruction, index uint16) error {
+	if len(instruction.Operands) != 3 {
+		return fmt.Errorf("multianewarray requires three operands")
+	}
+	descriptor, ok := frame.Class.Pool.ClassName(index)
+	if !ok || !strings.HasPrefix(descriptor, "[") {
+		return fmt.Errorf("invalid multianewarray class constant %d", index)
+	}
+	dimensions := int(instruction.Operands[2])
+	availableDimensions := 0
+	for availableDimensions < len(descriptor) && descriptor[availableDimensions] == '[' {
+		availableDimensions++
+	}
+	if dimensions == 0 || dimensions > availableDimensions {
+		return fmt.Errorf("invalid multianewarray dimensions %d for %s", dimensions, descriptor)
+	}
+
+	lengths := make([]int32, dimensions)
+	for dimension := dimensions - 1; dimension >= 0; dimension-- {
+		length, err := popInt(frame)
+		if err != nil {
+			return err
+		}
+		if length < 0 {
+			return &JavaException{ClassName: "java/lang/NegativeArraySizeException", Message: fmt.Sprintf("dimension %d has length %d", dimension, length)}
+		}
+		lengths[dimension] = length
+	}
+
+	reference, err := m.allocateMultiArray(descriptor, lengths, 0)
+	if err != nil {
+		return err
+	}
+	if err := frame.push(ReferenceValue(reference)); err != nil {
+		return err
+	}
+	frame.pc += instruction.Size()
+	return nil
+}
+
+func (m *Machine) allocateMultiArray(descriptor string, lengths []int32, dimension int) (Reference, error) {
+	if descriptor == "" || descriptor[0] != '[' || dimension >= len(lengths) {
+		return 0, fmt.Errorf("invalid multidimensional array descriptor %q", descriptor)
+	}
+	component := descriptor[1:]
+	reference, err := m.Heap.AllocateArray(component, lengths[dimension])
+	if err != nil {
+		return 0, err
+	}
+	if dimension+1 == len(lengths) {
+		return reference, nil
+	}
+	for index := int32(0); index < lengths[dimension]; index++ {
+		child, err := m.allocateMultiArray(component, lengths, dimension+1)
+		if err != nil {
+			return 0, err
+		}
+		if err := m.Heap.ArrayStore(reference, index, ReferenceValue(child)); err != nil {
+			return 0, err
+		}
+	}
+	return reference, nil
 }
 
 func (m *Machine) executeTypeCheck(ctx context.Context, frame *Frame, instruction bytecode.Instruction, index uint16) error {
@@ -770,6 +871,16 @@ func (m *Machine) staticValue(key FieldKey, kind ValueKind) Value {
 	if found {
 		return value
 	}
+	if key.Owner == "java/lang/System" && (key.Name == "out" || key.Name == "err") && key.Descriptor == "Ljava/io/PrintStream;" {
+		reference, err := m.Heap.AllocateObject("java/io/PrintStream")
+		if err == nil {
+			value = ReferenceValue(reference)
+			m.staticsMu.Lock()
+			m.statics[key] = value
+			m.staticsMu.Unlock()
+			return value
+		}
+	}
 	return defaultValue(kind)
 }
 
@@ -806,11 +917,11 @@ func hostSuperclass(name string) string {
 		return "javax/microedition/lcdui/Canvas"
 	case "javax/microedition/lcdui/Canvas":
 		return "javax/microedition/lcdui/Displayable"
-	case "javax/microedition/lcdui/Displayable", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer":
+	case "javax/microedition/lcdui/Displayable", "javax/microedition/midlet/MIDlet", "java/lang/String", "java/lang/Class", "java/lang/StringBuffer", "java/lang/Integer", "java/util/Hashtable":
 		return "java/lang/Object"
 	case "java/io/ByteArrayInputStream":
 		return "java/io/InputStream"
-	case "java/io/InputStream":
+	case "java/io/InputStream", "java/io/PrintStream":
 		return "java/lang/Object"
 	case "java/lang/Thread":
 		return "java/lang/Object"
@@ -818,12 +929,20 @@ func hostSuperclass(name string) string {
 		return "java/lang/IllegalArgumentException"
 	case "java/lang/IllegalArgumentException":
 		return "java/lang/RuntimeException"
-	case "java/lang/NullPointerException", "java/lang/ArrayStoreException", "java/lang/ArrayIndexOutOfBoundsException":
+	case "java/lang/StringIndexOutOfBoundsException":
+		return "java/lang/IndexOutOfBoundsException"
+	case "java/lang/NullPointerException", "java/lang/ArrayStoreException", "java/lang/IndexOutOfBoundsException", "java/lang/ArrayIndexOutOfBoundsException", "java/lang/IllegalStateException", "java/lang/NegativeArraySizeException":
 		return "java/lang/RuntimeException"
 	case "java/lang/RuntimeException":
 		return "java/lang/Exception"
 	case "java/lang/Exception":
 		return "java/lang/Throwable"
+	case "java/io/UnsupportedEncodingException":
+		return "java/io/IOException"
+	case "java/io/IOException":
+		return "java/lang/Exception"
+	case "javax/microedition/media/MediaException":
+		return "java/lang/Exception"
 	case "java/lang/Throwable":
 		return "java/lang/Object"
 	case "javax/microedition/rms/RecordStoreNotFoundException", "javax/microedition/rms/InvalidRecordIDException", "javax/microedition/rms/RecordStoreNotOpenException":
@@ -831,6 +950,8 @@ func hostSuperclass(name string) string {
 	case "javax/microedition/rms/RecordStoreException":
 		return "java/lang/Exception"
 	case "javax/microedition/lcdui/Display", "javax/microedition/lcdui/Image", "javax/microedition/lcdui/Graphics":
+		return "java/lang/Object"
+	case "javax/microedition/media/Player", "javax/microedition/media/control/VolumeControl":
 		return "java/lang/Object"
 	case "javax/microedition/rms/RecordStore":
 		return "java/lang/Object"

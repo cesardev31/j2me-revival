@@ -111,6 +111,10 @@ func (i *Interpreter) step(frame *Frame) error {
 		err = popTwoSlots(frame)
 	case opcode == 0x59:
 		err = duplicate(frame)
+	case opcode == 0x5a:
+		err = duplicateX1(frame)
+	case opcode == 0x5b:
+		err = duplicateX2(frame)
 	case opcode == 0x5c:
 		err = duplicateTwo(frame)
 	case opcode == 0x60 || opcode == 0x64 || opcode == 0x68 || opcode == 0x6c || opcode == 0x70 || opcode == 0x7e || opcode == 0x80 || opcode == 0x82:
@@ -282,6 +286,48 @@ func duplicate(frame *Frame) error {
 		return err
 	}
 	return frame.push(value)
+}
+
+func duplicateX1(frame *Frame) error {
+	first, err := frame.pop()
+	if err != nil {
+		return err
+	}
+	second, err := frame.pop()
+	if err != nil || first.width() != 1 || second.width() != 1 {
+		return fmt.Errorf("dup_x1 requires two category-1 values")
+	}
+	for _, value := range []Value{first, second, first} {
+		if err := frame.push(value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func duplicateX2(frame *Frame) error {
+	first, err := frame.pop()
+	if err != nil || first.width() != 1 {
+		return fmt.Errorf("dup_x2 requires a category-1 top value")
+	}
+	second, err := frame.pop()
+	if err != nil {
+		return err
+	}
+	values := []Value{first, second, first}
+	if second.width() == 1 {
+		third, err := frame.pop()
+		if err != nil || third.width() != 1 {
+			return fmt.Errorf("dup_x2 has invalid category combination")
+		}
+		values = []Value{first, third, second, first}
+	}
+	for _, value := range values {
+		if err := frame.push(value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func duplicateTwo(frame *Frame) error {

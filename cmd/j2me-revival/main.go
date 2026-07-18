@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,13 +11,11 @@ import (
 	"github.com/j2me-revival/j2me-revival/api"
 	jararchive "github.com/j2me-revival/j2me-revival/internal/archive/jar"
 	"github.com/j2me-revival/j2me-revival/internal/config"
+	"github.com/j2me-revival/j2me-revival/internal/emulator/bootstrap"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/bytecode"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/classfile"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/classloader"
-	"github.com/j2me-revival/j2me-revival/internal/emulator/jvm"
 	"github.com/j2me-revival/j2me-revival/internal/logger"
-	memorystore "github.com/j2me-revival/j2me-revival/internal/storage/memory"
-	rmsstore "github.com/j2me-revival/j2me-revival/internal/storage/rms"
 )
 
 func main() {
@@ -259,108 +256,37 @@ func verifyJAR(ctx context.Context, filename string, output io.Writer) error {
 }
 
 func probeJAR(ctx context.Context, filename string, output io.Writer) error {
-	file, err := os.Open(filename)
-	if err != nil {
-		return fmt.Errorf("open JAR: %w", err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return fmt.Errorf("stat JAR: %w", err)
-	}
-	inspector := jararchive.NewInspector()
-	metadata, err := inspector.Inspect(ctx, file, info.Size())
+	result, err := bootstrap.Probe(ctx, filename, 100_000)
 	if err != nil {
 		return err
 	}
-	loader := classloader.NewArchiveLoader(inspector, file, info.Size())
-	class, err := loader.Load(ctx, metadata.MIDletClass)
-	if err != nil {
-		return err
+	if result.ConstructorCompleted {
+		fmt.Fprintf(output, "Constructor completed: %s\n", result.Name)
+	} else {
+		fmt.Fprintf(output, "Constructor boundary: %s\n", result.Name)
 	}
-	constructor, found := class.FindMethod("<init>", "()V")
-	if !found {
-		return fmt.Errorf("%s has no default constructor", class.Name)
+	fmt.Fprintf(output, "Executed instructions: %d\n", result.ConstructorInstructions)
+	fmt.Fprintf(output, "Pending runnables: %d\n", result.PendingRunnables)
+	if !result.ConstructorCompleted {
+		fmt.Fprintf(output, "Next runtime boundary: %v\n", result.Boundary)
+		fmt.Fprintf(output, "Framebuffer: %dx%d sequence=%d\n", result.Frame.Width, result.Frame.Height, result.Frame.Sequence)
+		return nil
 	}
-	heap := jvm.NewHeap()
-	receiver, err := heap.AllocateObject(class.Name)
-	if err != nil {
-		return err
+	if result.StartCompleted {
+		fmt.Fprintf(output, "startApp completed: %d instructions\n", result.StartInstructions)
+	} else {
+		fmt.Fprintf(output, "startApp boundary: %d instructions\n", result.StartInstructions)
+		fmt.Fprintf(output, "Next runtime boundary: %v\n", result.Boundary)
+		fmt.Fprintf(output, "Framebuffer: %dx%d sequence=%d\n", result.Frame.Width, result.Frame.Height, result.Frame.Sequence)
+		return nil
 	}
-	properties := map[string]string{
-		"MIDlet-Name":    metadata.Name,
-		"MIDlet-Vendor":  metadata.Vendor,
-		"MIDlet-Version": metadata.Version,
+	if result.Boundary != nil {
+		fmt.Fprintf(output, "Game loop instructions: %d\n", result.RunInstructions)
+		fmt.Fprintf(output, "Game loop boundary: %v\n", result.Boundary)
+	} else {
+		fmt.Fprintf(output, "Game loop yielded: %d instructions\n", result.RunInstructions)
 	}
-	natives := jvm.NewCLDCNatives(properties)
-	resourceProvider := jararchive.NewResourceProvider(inspector, file, info.Size())
-	if err := jvm.RegisterResourceNatives(natives, resourceProvider); err != nil {
-		return err
-	}
-	rmsService, err := rmsstore.New(memorystore.New(), metadata.Vendor+":"+metadata.Name)
-	if err != nil {
-		return err
-	}
-	if err := jvm.RegisterRMSNatives(natives, rmsService); err != nil {
-		return err
-	}
-	if err := jvm.RegisterLCDUIImageNatives(natives, jvm.NewImageStore()); err != nil {
-		return err
-	}
-	machine := jvm.NewMachine(loader, heap, natives)
-	result, err := machine.Execute(ctx, class, constructor, []jvm.Value{jvm.ReferenceValue(receiver)}, 100_000)
-	if err != nil {
-		var unsupported *jvm.UnsupportedOpcodeError
-		var missingMethod *jvm.MissingMethodError
-		if errors.As(err, &unsupported) || errors.As(err, &missingMethod) {
-			fmt.Fprintf(output, "Constructor probe: %s\n", metadata.Name)
-			fmt.Fprintf(output, "Executed instructions: %d\n", result.Instructions)
-			fmt.Fprintf(output, "Call depth at boundary: %d\n", result.Depth)
-			fmt.Fprintf(output, "Next runtime boundary: %v\n", err)
-			return nil
-		}
-		return err
-	}
-	fmt.Fprintf(output, "Constructor completed: %s\n", metadata.Name)
-	fmt.Fprintf(output, "Executed instructions: %d\n", result.Instructions)
-	fmt.Fprintf(output, "Pending runnables: %d\n", machine.PendingRunnableCount())
-	startApp, found := class.FindMethod("startApp", "()V")
-	if !found {
-		return fmt.Errorf("%s has no startApp()V", class.Name)
-	}
-	startResult, err := machine.Execute(ctx, class, startApp, []jvm.Value{jvm.ReferenceValue(receiver)}, 100_000)
-	if err != nil {
-		var unsupported *jvm.UnsupportedOpcodeError
-		var missingMethod *jvm.MissingMethodError
-		if errors.As(err, &unsupported) || errors.As(err, &missingMethod) {
-			fmt.Fprintf(output, "startApp instructions: %d\n", startResult.Instructions)
-			fmt.Fprintf(output, "startApp boundary: %v\n", err)
-			return nil
-		}
-		return err
-	}
-	fmt.Fprintf(output, "startApp completed: %d instructions\n", startResult.Instructions)
-	if runnable, ok := machine.DequeueRunnable(); ok {
-		className, err := heap.ClassName(runnable)
-		if err != nil {
-			return err
-		}
-		runnableClass, err := loader.Load(ctx, className)
-		if err != nil {
-			return err
-		}
-		runMethod, found := runnableClass.FindMethod("run", "()V")
-		if !found {
-			return fmt.Errorf("scheduled %s has no run()V", className)
-		}
-		runResult, runErr := machine.Execute(ctx, runnableClass, runMethod, []jvm.Value{jvm.ReferenceValue(runnable)}, 100_000)
-		if runErr != nil {
-			fmt.Fprintf(output, "Game loop instructions: %d\n", runResult.Instructions)
-			fmt.Fprintf(output, "Game loop boundary: %v\n", runErr)
-			return nil
-		}
-		fmt.Fprintf(output, "Game loop yielded: %d instructions\n", runResult.Instructions)
-	}
+	fmt.Fprintf(output, "Framebuffer: %dx%d sequence=%d\n", result.Frame.Width, result.Frame.Height, result.Frame.Sequence)
 	return nil
 }
 
