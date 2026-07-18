@@ -27,6 +27,17 @@ func (c *Class) FindMethod(name, descriptor string) (*Member, bool) {
 	return nil, false
 }
 
+// FindField resolves a field declared directly by this class.
+func (c *Class) FindField(name, descriptor string) (*Member, bool) {
+	for index := range c.Fields {
+		field := &c.Fields[index]
+		if field.Name == name && field.Descriptor == descriptor {
+			return field, true
+		}
+	}
+	return nil, false
+}
+
 // Member describes a field or method. Code is nil for fields and abstract or
 // native methods.
 type Member struct {

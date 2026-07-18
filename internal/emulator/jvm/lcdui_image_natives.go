@@ -177,6 +177,28 @@ func RegisterLCDUIImageNatives(registry *NativeRegistry, images *ImageStore) err
 	}); err != nil {
 		return err
 	}
+	if err := registry.Register(MethodKey{"javax/microedition/lcdui/Image", "createImage", "(Ljavax/microedition/lcdui/Image;)Ljavax/microedition/lcdui/Image;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		sourceReference, _ := arguments[0].Reference()
+		if sourceReference == 0 {
+			return NativeResult{}, &JavaException{ClassName: "java/lang/NullPointerException", Message: "source image is null"}
+		}
+		source, err := images.Get(sourceReference)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		copyImage, err := bitmap.FromRGBA(source.Pixels(), source.Width(), source.Height(), source.Width()*4)
+		if err != nil {
+			return NativeResult{}, err
+		}
+		reference, err := machine.Heap.AllocateObject("javax/microedition/lcdui/Image")
+		if err != nil {
+			return NativeResult{}, err
+		}
+		images.bind(reference, copyImage)
+		return NativeResult{Value: ReferenceValue(reference), HasValue: true}, nil
+	}); err != nil {
+		return err
+	}
 	for _, registration := range []struct {
 		key       MethodKey
 		dimension func(bitmap.Image) int

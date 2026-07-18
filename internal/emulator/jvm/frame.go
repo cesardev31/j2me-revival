@@ -88,8 +88,8 @@ func (f *Frame) loadLocal(index uint16, kind ValueKind) (Value, error) {
 	if value.kind != kind {
 		return Value{}, fmt.Errorf("local %d contains %s, want %s", index, value.kind, kind)
 	}
-	if kind == ValueLong && (int(index)+1 >= len(f.locals) || f.locals[index+1].kind != valueTop) {
-		return Value{}, fmt.Errorf("long local %d has no second slot", index)
+	if (kind == ValueLong || kind == ValueDouble) && (int(index)+1 >= len(f.locals) || f.locals[index+1].kind != valueTop) {
+		return Value{}, fmt.Errorf("category-2 local %d has no second slot", index)
 	}
 	return value, nil
 }
@@ -101,14 +101,14 @@ func (f *Frame) storeLocal(index uint16, value Value) error {
 	if int(index)+int(value.width()) > len(f.locals) {
 		return fmt.Errorf("local %d with width %d exceeds %d locals", index, value.width(), len(f.locals))
 	}
-	if f.locals[index].kind == ValueLong && int(index)+1 < len(f.locals) {
+	if (f.locals[index].kind == ValueLong || f.locals[index].kind == ValueDouble) && int(index)+1 < len(f.locals) {
 		f.locals[index+1] = Value{}
 	}
-	if f.locals[index].kind == valueTop && index > 0 && f.locals[index-1].kind == ValueLong {
+	if f.locals[index].kind == valueTop && index > 0 && (f.locals[index-1].kind == ValueLong || f.locals[index-1].kind == ValueDouble) {
 		f.locals[index-1] = Value{}
 	}
 	f.locals[index] = value
-	if value.kind == ValueLong {
+	if value.kind == ValueLong || value.kind == ValueDouble {
 		f.locals[index+1] = Value{kind: valueTop}
 	}
 	return nil

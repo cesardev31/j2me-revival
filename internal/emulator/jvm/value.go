@@ -13,6 +13,7 @@ const (
 	ValueInt
 	ValueLong
 	ValueFloat
+	ValueDouble
 	ValueReference
 	valueTop
 )
@@ -31,6 +32,9 @@ func IntValue(value int32) Value  { return Value{kind: ValueInt, raw: int64(valu
 func LongValue(value int64) Value { return Value{kind: ValueLong, raw: value} }
 func FloatValue(value float32) Value {
 	return Value{kind: ValueFloat, raw: int64(math.Float32bits(value))}
+}
+func DoubleValue(value float64) Value {
+	return Value{kind: ValueDouble, raw: int64(math.Float64bits(value))}
 }
 func ReferenceValue(value Reference) Value { return Value{kind: ValueReference, raw: int64(value)} }
 
@@ -57,6 +61,13 @@ func (v Value) Float32() (float32, error) {
 	return math.Float32frombits(uint32(v.raw)), nil
 }
 
+func (v Value) Float64() (float64, error) {
+	if v.kind != ValueDouble {
+		return 0, fmt.Errorf("value kind is %s, want double", v.kind)
+	}
+	return math.Float64frombits(uint64(v.raw)), nil
+}
+
 func (v Value) Reference() (Reference, error) {
 	if v.kind != ValueReference {
 		return 0, fmt.Errorf("value kind is %s, want reference", v.kind)
@@ -65,7 +76,7 @@ func (v Value) Reference() (Reference, error) {
 }
 
 func (v Value) width() uint16 {
-	if v.kind == ValueLong {
+	if v.kind == ValueLong || v.kind == ValueDouble {
 		return 2
 	}
 	return 1
@@ -81,6 +92,8 @@ func (k ValueKind) String() string {
 		return "long"
 	case ValueFloat:
 		return "float"
+	case ValueDouble:
+		return "double"
 	case ValueReference:
 		return "reference"
 	case valueTop:

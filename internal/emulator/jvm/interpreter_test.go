@@ -107,6 +107,15 @@ func TestInterpreterExecutesFloatArithmetic(t *testing.T) {
 	assertIntResult(t, frame, 4)
 }
 
+func TestInterpreterExecutesDoubleArithmetic(t *testing.T) {
+	// 1.0d + 1.0d -> int 2, exercising category-2 stack handling.
+	frame := newTestFrame(t, []byte{0x0f, 0x0f, 0x63, 0x8e, 0xac}, 4, 0)
+	if _, err := NewInterpreter().Execute(context.Background(), frame, 10); err != nil {
+		t.Fatalf("Execute returned an error: %v", err)
+	}
+	assertIntResult(t, frame, 2)
+}
+
 func TestInterpreterExecutesDupXInstructions(t *testing.T) {
 	tests := []struct {
 		name     string

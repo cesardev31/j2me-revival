@@ -32,6 +32,7 @@ type Machine struct {
 	runnables   []Reference
 	resolveMu   sync.RWMutex
 	resolved    map[MethodKey]resolvedMethod
+	fieldOwners map[FieldKey]string
 }
 
 type resolvedMethod struct {
@@ -145,7 +146,7 @@ func NewMachine(loader classloader.Loader, heap *Heap, natives *NativeRegistry) 
 	if natives == nil {
 		natives = NewNativeRegistry()
 	}
-	return &Machine{Loader: loader, Heap: heap, Natives: natives, interpreter: NewInterpreter(), decoded: make(map[*classfile.Code][]cachedInstruction), statics: make(map[FieldKey]Value), initialized: make(map[string]classInitialization), resolved: make(map[MethodKey]resolvedMethod)}
+	return &Machine{Loader: loader, Heap: heap, Natives: natives, interpreter: NewInterpreter(), decoded: make(map[*classfile.Code][]cachedInstruction), statics: make(map[FieldKey]Value), initialized: make(map[string]classInitialization), resolved: make(map[MethodKey]resolvedMethod), fieldOwners: make(map[FieldKey]string)}
 }
 
 // Start creates a resumable method execution.
@@ -604,7 +605,7 @@ func (m *Machine) executeArray(frame *Frame, instruction bytecode.Instruction, i
 }
 
 func primitiveArrayComponent(arrayType byte) (string, bool) {
-	components := map[byte]string{4: "Z", 5: "C", 6: "F", 8: "B", 9: "S", 10: "I", 11: "J"}
+	components := map[byte]string{4: "Z", 5: "C", 6: "F", 7: "D", 8: "B", 9: "S", 10: "I", 11: "J"}
 	component, ok := components[arrayType]
 	return component, ok
 }
@@ -615,6 +616,9 @@ func arrayOpcodeKind(opcode byte) ValueKind {
 	}
 	if opcode == 0x30 || opcode == 0x51 {
 		return ValueFloat
+	}
+	if opcode == 0x31 || opcode == 0x52 {
+		return ValueDouble
 	}
 	if opcode == 0x32 || opcode == 0x53 {
 		return ValueReference
@@ -630,6 +634,8 @@ func arrayOpcodeMatches(opcode byte, component string) bool {
 		return component == "J"
 	case 0x30, 0x51:
 		return component == "F"
+	case 0x31, 0x52:
+		return component == "D"
 	case 0x32, 0x53:
 		return strings.HasPrefix(component, "L") || strings.HasPrefix(component, "[")
 	case 0x33, 0x54:
@@ -664,6 +670,11 @@ func (m *Machine) loadConstant(pool classfile.ConstantPool, index uint16, opcode
 			return Value{}, fmt.Errorf("ldc2_w cannot load float")
 		}
 		return FloatValue(math.Float32frombits(uint32(constant.Bits))), nil
+	case classfile.ConstantDouble:
+		if opcode != 0x14 {
+			return Value{}, fmt.Errorf("double constant requires ldc2_w")
+		}
+		return DoubleValue(math.Float64frombits(constant.Bits)), nil
 	case classfile.ConstantString:
 		text, ok := pool.UTF8(constant.First)
 		if !ok {
@@ -680,9 +691,13 @@ func (m *Machine) executeField(ctx context.Context, frames *[]*Frame, frame *Fra
 	if err != nil || reference.Tag != classfile.ConstantFieldRef {
 		return fmt.Errorf("invalid field reference %d", index)
 	}
-	key := FieldKey{Owner: reference.ClassName, Name: reference.Name, Descriptor: reference.Descriptor}
+	owner, err := m.resolveFieldOwner(ctx, reference.ClassName, reference.Name, reference.Descriptor)
+	if err != nil {
+		return err
+	}
+	key := FieldKey{Owner: owner, Name: reference.Name, Descriptor: reference.Descriptor}
 	if instruction.Opcode == 0xb2 || instruction.Opcode == 0xb3 {
-		if scheduled, err := m.ensureInitialized(ctx, reference.ClassName, frames); err != nil {
+		if scheduled, err := m.ensureInitialized(ctx, owner, frames); err != nil {
 			return err
 		} else if scheduled {
 			return nil
@@ -737,6 +752,34 @@ func (m *Machine) executeField(ctx context.Context, frames *[]*Frame, frame *Fra
 		frame.pc += instruction.Size()
 	}
 	return err
+}
+
+func (m *Machine) resolveFieldOwner(ctx context.Context, className, name, descriptor string) (string, error) {
+	key := FieldKey{Owner: className, Name: name, Descriptor: descriptor}
+	m.resolveMu.RLock()
+	owner, cached := m.fieldOwners[key]
+	m.resolveMu.RUnlock()
+	if cached {
+		return owner, nil
+	}
+	owner = className
+	if !isHostClass(className) {
+		for current := className; current != "" && !isHostClass(current); {
+			class, err := m.Loader.Load(ctx, current)
+			if err != nil {
+				return "", err
+			}
+			if _, found := class.FindField(name, descriptor); found {
+				owner = current
+				break
+			}
+			current = class.SuperName
+		}
+	}
+	m.resolveMu.Lock()
+	m.fieldOwners[key] = owner
+	m.resolveMu.Unlock()
+	return owner, nil
 }
 
 func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *Frame, instruction bytecode.Instruction, index uint16) error {
@@ -1016,6 +1059,8 @@ func defaultValue(kind ValueKind) Value {
 		return LongValue(0)
 	case ValueFloat:
 		return FloatValue(0)
+	case ValueDouble:
+		return DoubleValue(0)
 	case ValueReference:
 		return ReferenceValue(0)
 	default:

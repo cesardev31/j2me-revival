@@ -3,6 +3,7 @@ package jvm
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -245,6 +246,10 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		}
 		return NativeResult{Value: IntValue(int32(parsed)), HasValue: true}, nil
 	})
+	register(MethodKey{"java/lang/Integer", "toString", "(I)Ljava/lang/String;"}, func(_ context.Context, machine *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Int32()
+		return NativeResult{Value: ReferenceValue(machine.Heap.AllocateString(strconv.FormatInt(int64(value), 10))), HasValue: true}, nil
+	})
 	allocateInteger := func(machine *Machine, value int32) (NativeResult, error) {
 		reference, err := machine.Heap.AllocateObject("java/lang/Integer")
 		if err != nil {
@@ -323,6 +328,26 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 	register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "getKeyCode", "(I)I"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
 		return NativeResult{Value: arguments[0], HasValue: true}, nil
 	})
+	register(MethodKey{"javax/microedition/lcdui/Canvas", "getGameAction", "(I)I"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		keyCode, _ := arguments[0].Int32()
+		// MIDP Canvas action constants: UP=1, LEFT=2, RIGHT=5,
+		// DOWN=6 and FIRE=8. Numeric keypad aliases match common Nokia
+		// devices targeted by these games.
+		action := int32(0)
+		switch keyCode {
+		case -1, '2':
+			action = 1
+		case -3, '4':
+			action = 2
+		case -4, '6':
+			action = 5
+		case -2, '8':
+			action = 6
+		case -5, '5':
+			action = 8
+		}
+		return NativeResult{Value: IntValue(action), HasValue: true}, nil
+	})
 	register(MethodKey{"javax/microedition/lcdui/Canvas", "setFullScreenMode", "(Z)V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
 		return NativeResult{}, nil
 	})
@@ -391,6 +416,24 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		}
 		return NativeResult{Value: LongValue(value), HasValue: true}, nil
 	})
+	register(MethodKey{"java/lang/Math", "abs", "(F)F"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Float32()
+		return NativeResult{Value: FloatValue(float32(math.Abs(float64(value)))), HasValue: true}, nil
+	})
+	register(MethodKey{"java/lang/Math", "abs", "(D)D"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+		value, _ := arguments[0].Float64()
+		return NativeResult{Value: DoubleValue(math.Abs(value)), HasValue: true}, nil
+	})
+	for name, operation := range map[string]func(float64) float64{
+		"cos":  math.Cos,
+		"sin":  math.Sin,
+		"sqrt": math.Sqrt,
+	} {
+		register(MethodKey{"java/lang/Math", name, "(D)D"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+			value, _ := arguments[0].Float64()
+			return NativeResult{Value: DoubleValue(operation(value)), HasValue: true}, nil
+		})
+	}
 	for name, operation := range map[string]func(int32, int32) int32{
 		"min": func(left, right int32) int32 {
 			if left < right {
@@ -429,6 +472,26 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 			left, _ := arguments[0].Int64()
 			right, _ := arguments[1].Int64()
 			return NativeResult{Value: LongValue(operation(left, right)), HasValue: true}, nil
+		})
+	}
+	for name, operation := range map[string]func(float32, float32) float32{
+		"min": func(left, right float32) float32 { return float32(math.Min(float64(left), float64(right))) },
+		"max": func(left, right float32) float32 { return float32(math.Max(float64(left), float64(right))) },
+	} {
+		register(MethodKey{"java/lang/Math", name, "(FF)F"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+			left, _ := arguments[0].Float32()
+			right, _ := arguments[1].Float32()
+			return NativeResult{Value: FloatValue(operation(left, right)), HasValue: true}, nil
+		})
+	}
+	for name, operation := range map[string]func(float64, float64) float64{
+		"min": math.Min,
+		"max": math.Max,
+	} {
+		register(MethodKey{"java/lang/Math", name, "(DD)D"}, func(_ context.Context, _ *Machine, _ Reference, arguments []Value) (NativeResult, error) {
+			left, _ := arguments[0].Float64()
+			right, _ := arguments[1].Float64()
+			return NativeResult{Value: DoubleValue(operation(left, right)), HasValue: true}, nil
 		})
 	}
 
@@ -531,6 +594,13 @@ func registerRandomNatives(register func(MethodKey, NativeMethod)) {
 		return NativeResult{}, machine.Heap.InitializeRandom(receiver, 1)
 	})
 	register(MethodKey{"java/util/Random", "<init>", "(J)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+		seed, err := arguments[0].Int64()
+		if err != nil {
+			return NativeResult{}, err
+		}
+		return NativeResult{}, machine.Heap.InitializeRandom(receiver, seed)
+	})
+	register(MethodKey{"java/util/Random", "setSeed", "(J)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		seed, err := arguments[0].Int64()
 		if err != nil {
 			return NativeResult{}, err

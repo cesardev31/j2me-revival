@@ -46,6 +46,41 @@ func TestMachineReadsAndWritesInstanceField(t *testing.T) {
 	}
 }
 
+func TestMachineResolvesInheritedFieldToDeclaringClass(t *testing.T) {
+	descriptor := "Ljava/lang/Object;"
+	base := &classfile.Class{
+		Name:   "Base",
+		Pool:   fieldPool("Base", "value", descriptor),
+		Fields: []classfile.Member{{Name: "value", Descriptor: descriptor}},
+		Methods: []classfile.Member{{
+			Name: "set", Descriptor: "(Ljava/lang/Object;)V",
+			Code: &classfile.Code{MaxStack: 2, MaxLocals: 2, Bytecode: []byte{0x2a, 0x2b, 0xb5, 0x00, 0x06, 0xb1}},
+		}},
+	}
+	sub := &classfile.Class{
+		Name: "Sub", SuperName: "Base", Pool: fieldPool("Sub", "value", descriptor),
+		Methods: []classfile.Member{{
+			Name: "get", Descriptor: "()Ljava/lang/Object;",
+			Code: &classfile.Code{MaxStack: 1, MaxLocals: 1, Bytecode: []byte{0x2a, 0xb4, 0x00, 0x06, 0xb0}},
+		}},
+	}
+	heap := NewHeap()
+	receiver, _ := heap.AllocateObject("Sub")
+	want, _ := heap.AllocateObject("java/lang/Object")
+	machine := NewMachine(mapLoader{"Base": base, "Sub": sub}, heap, NewCLDCNatives(nil))
+	if _, err := machine.Execute(context.Background(), base, &base.Methods[0], []Value{ReferenceValue(receiver), ReferenceValue(want)}, 20); err != nil {
+		t.Fatal(err)
+	}
+	result, err := machine.Execute(context.Background(), sub, &sub.Methods[0], []Value{ReferenceValue(receiver)}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := result.Value.Reference()
+	if got != want {
+		t.Fatalf("inherited field value = %d, want %d", got, want)
+	}
+}
+
 func TestMachineAllocatesAndUsesPrimitiveArray(t *testing.T) {
 	class := &classfile.Class{Name: "A"}
 	method := classfile.Member{Name: "array", Descriptor: "()I", Code: &classfile.Code{MaxStack: 3, MaxLocals: 1, Bytecode: []byte{
@@ -197,6 +232,24 @@ func TestCLDCNativesRegisterMIDPBaseConstructors(t *testing.T) {
 	}
 }
 
+func TestCanvasGetGameActionMapsDirectionalAndFireKeys(t *testing.T) {
+	registry := NewCLDCNatives(nil)
+	getGameAction, found := registry.lookup(MethodKey{"javax/microedition/lcdui/Canvas", "getGameAction", "(I)I"})
+	if !found {
+		t.Fatal("Canvas.getGameAction was not registered")
+	}
+	for keyCode, expected := range map[int32]int32{-1: 1, -3: 2, -4: 5, -2: 6, -5: 8, '2': 1, '5': 8, -6: 0} {
+		result, err := getGameAction(context.Background(), nil, 0, []Value{IntValue(keyCode)})
+		if err != nil {
+			t.Fatalf("getGameAction(%d): %v", keyCode, err)
+		}
+		action, _ := result.Value.Int32()
+		if action != expected {
+			t.Fatalf("getGameAction(%d) = %d, want %d", keyCode, action, expected)
+		}
+	}
+}
+
 func TestHashtableMatchesDistinctIntegerKeysByValue(t *testing.T) {
 	heap := NewHeap()
 	registry := NewCLDCNatives(nil)
@@ -248,6 +301,55 @@ func TestIntegerValueOfStringCreatesBoxedInteger(t *testing.T) {
 	integer, _ := value.Int32()
 	if integer != 42 {
 		t.Fatalf("boxed value = %d, want 42", integer)
+	}
+}
+
+func TestIntegerToStringFormatsSignedDecimal(t *testing.T) {
+	heap := NewHeap()
+	registry := NewCLDCNatives(nil)
+	machine := NewMachine(nil, heap, registry)
+	toString, found := registry.lookup(MethodKey{"java/lang/Integer", "toString", "(I)Ljava/lang/String;"})
+	if !found {
+		t.Fatal("Integer.toString(int) was not registered")
+	}
+	result, err := toString(context.Background(), machine, 0, []Value{IntValue(-42)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference, _ := result.Value.Reference()
+	formatted, err := heap.String(reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if formatted != "-42" {
+		t.Fatalf("Integer.toString(-42) = %q", formatted)
+	}
+}
+
+func TestRandomSetSeedRestartsDeterministicSequence(t *testing.T) {
+	heap := NewHeap()
+	registry := NewCLDCNatives(nil)
+	machine := NewMachine(nil, heap, registry)
+	reference, _ := heap.AllocateObject("java/util/Random")
+	constructor, _ := registry.lookup(MethodKey{"java/util/Random", "<init>", "(J)V"})
+	setSeed, _ := registry.lookup(MethodKey{"java/util/Random", "setSeed", "(J)V"})
+	nextInt, _ := registry.lookup(MethodKey{"java/util/Random", "nextInt", "()I"})
+	if _, err := constructor(context.Background(), machine, reference, []Value{LongValue(123)}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := nextInt(context.Background(), machine, reference, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setSeed(context.Background(), machine, reference, []Value{LongValue(123)}); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := nextInt(context.Background(), machine, reference, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Value.raw != restarted.Value.raw {
+		t.Fatalf("sequence did not restart: %d != %d", first.Value.raw, restarted.Value.raw)
 	}
 }
 
