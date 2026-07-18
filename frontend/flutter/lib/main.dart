@@ -9,11 +9,14 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-const frameWidth = 240;
-const frameHeight = 320;
-
 typedef _OpenNative = ffi.Uint64 Function(ffi.Pointer<ffi.Char>);
 typedef _OpenDart = int Function(ffi.Pointer<ffi.Char>);
+typedef _OpenSizedNative = ffi.Uint64 Function(
+  ffi.Pointer<ffi.Char>,
+  ffi.Int,
+  ffi.Int,
+);
+typedef _OpenSizedDart = int Function(ffi.Pointer<ffi.Char>, int, int);
 typedef _StartNative = ffi.Int32 Function(ffi.Uint64);
 typedef _StartDart = int Function(int);
 typedef _FrameNative = ffi.Int32 Function(
@@ -22,10 +25,34 @@ typedef _FrameNative = ffi.Int32 Function(
   ffi.Uint64,
 );
 typedef _FrameDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
+typedef _FrameInfoNative = ffi.Int32 Function(
+  ffi.Uint64,
+  ffi.Pointer<ffi.Int>,
+  ffi.Pointer<ffi.Int>,
+  ffi.Pointer<ffi.Int>,
+  ffi.Pointer<ffi.Uint64>,
+);
+typedef _FrameInfoDart = int Function(
+  int,
+  ffi.Pointer<ffi.Int>,
+  ffi.Pointer<ffi.Int>,
+  ffi.Pointer<ffi.Int>,
+  ffi.Pointer<ffi.Uint64>,
+);
 typedef _CloseNative = ffi.Int32 Function(ffi.Uint64);
 typedef _CloseDart = int Function(int);
 typedef _KeyNative = ffi.Int32 Function(ffi.Uint64, ffi.Int32, ffi.Int32);
 typedef _KeyDart = int Function(int, int, int);
+typedef _AudioAvailableNative = ffi.Int32 Function(ffi.Uint64);
+typedef _AudioAvailableDart = int Function(int);
+typedef _StateNative = ffi.Int32 Function(ffi.Uint64);
+typedef _StateDart = int Function(int);
+typedef _LastErrorNative = ffi.Int32 Function(
+  ffi.Uint64,
+  ffi.Pointer<ffi.Char>,
+  ffi.Uint64,
+);
+typedef _LastErrorDart = int Function(int, ffi.Pointer<ffi.Char>, int);
 typedef _InspectNative = ffi.Int32 Function(
   ffi.Pointer<ffi.Char>,
   ffi.Pointer<ffi.Char>,
@@ -55,6 +82,10 @@ class GameEntry {
     this.version = '',
     this.icon,
     this.isValid = true,
+    this.screenWidth = 240,
+    this.screenHeight = 320,
+    this.sourceSize = 0,
+    this.modifiedMillis = 0,
   });
 
   final String path;
@@ -63,16 +94,75 @@ class GameEntry {
   final String version;
   final Uint8List? icon;
   final bool isValid;
+  final int screenWidth;
+  final int screenHeight;
+  final int sourceSize;
+  final int modifiedMillis;
+
+  Map<String, dynamic> toJson() => {
+        'path': path,
+        'name': name,
+        'vendor': vendor,
+        'version': version,
+        'icon': icon == null ? null : base64Encode(icon!),
+        'isValid': isValid,
+        'screenWidth': screenWidth,
+        'screenHeight': screenHeight,
+        'sourceSize': sourceSize,
+        'modifiedMillis': modifiedMillis,
+      };
+
+  factory GameEntry.fromJson(Map<String, dynamic> json) {
+    final encodedIcon = json['icon'] as String?;
+    return GameEntry(
+      path: json['path'] as String,
+      name: json['name'] as String,
+      vendor: json['vendor'] as String? ?? '',
+      version: json['version'] as String? ?? '',
+      icon: encodedIcon == null ? null : base64Decode(encodedIcon),
+      isValid: json['isValid'] as bool? ?? true,
+      screenWidth: json['screenWidth'] as int? ?? 240,
+      screenHeight: json['screenHeight'] as int? ?? 320,
+      sourceSize: json['sourceSize'] as int? ?? 0,
+      modifiedMillis: json['modifiedMillis'] as int? ?? 0,
+    );
+  }
+}
+
+class EngineFrame {
+  const EngineFrame({
+    required this.width,
+    required this.height,
+    required this.stride,
+    required this.sequence,
+    required this.pixels,
+  });
+
+  final int width;
+  final int height;
+  final int stride;
+  final int sequence;
+  final Uint8List pixels;
 }
 
 class EngineBridge {
   EngineBridge() {
     _library = _openLibrary();
     _open = _library.lookupFunction<_OpenNative, _OpenDart>('J2ME_Open');
+    _openSized = _library
+        .lookupFunction<_OpenSizedNative, _OpenSizedDart>('J2ME_OpenSized');
     _start = _library.lookupFunction<_StartNative, _StartDart>('J2ME_Start');
     _frame = _library.lookupFunction<_FrameNative, _FrameDart>('J2ME_Frame');
+    _frameInfo = _library
+        .lookupFunction<_FrameInfoNative, _FrameInfoDart>('J2ME_FrameInfo');
     _close = _library.lookupFunction<_CloseNative, _CloseDart>('J2ME_Close');
     _key = _library.lookupFunction<_KeyNative, _KeyDart>('J2ME_Key');
+    _audioAvailable =
+        _library.lookupFunction<_AudioAvailableNative, _AudioAvailableDart>(
+            'J2ME_AudioAvailable');
+    _state = _library.lookupFunction<_StateNative, _StateDart>('J2ME_State');
+    _lastError = _library
+        .lookupFunction<_LastErrorNative, _LastErrorDart>('J2ME_LastError');
     _inspect =
         _library.lookupFunction<_InspectNative, _InspectDart>('J2ME_Inspect');
     _icon = _library.lookupFunction<_IconNative, _IconDart>('J2ME_Icon');
@@ -80,10 +170,15 @@ class EngineBridge {
 
   late final ffi.DynamicLibrary _library;
   late final _OpenDart _open;
+  late final _OpenSizedDart _openSized;
   late final _StartDart _start;
   late final _FrameDart _frame;
+  late final _FrameInfoDart _frameInfo;
   late final _CloseDart _close;
   late final _KeyDart _key;
+  late final _AudioAvailableDart _audioAvailable;
+  late final _StateDart _state;
+  late final _LastErrorDart _lastError;
   late final _InspectDart _inspect;
   late final _IconDart _icon;
 
@@ -108,13 +203,30 @@ class EngineBridge {
   }
 
   int open(String path) => _withPath(path, (pointer) => _open(pointer));
+  int openSized(String path, int width, int height) =>
+      _withPath(path, (pointer) => _openSized(pointer, width, height));
   int start(int handle) => _start(handle);
   int close(int handle) => _close(handle);
   int key(int handle, int key, bool pressed) =>
       _key(handle, key, pressed ? 1 : 0);
+  bool audioAvailable(int handle) => _audioAvailable(handle) == 1;
+  int state(int handle) => _state(handle);
+
+  String lastError(int handle) {
+    final buffer = calloc<ffi.Char>(4096);
+    try {
+      final length = _lastError(handle, buffer, 4096);
+      if (length <= 0) return '';
+      return buffer.cast<Utf8>().toDartString();
+    } finally {
+      calloc.free(buffer);
+    }
+  }
 
   GameEntry inspectGame(String path) {
     return _withPath(path, (pathPointer) {
+      final stat = File(path).statSync();
+      final display = _inferDisplayProfile(path);
       final metadataLength = _inspect(pathPointer, ffi.nullptr, 0);
       if (metadataLength < 0) {
         throw const FormatException('El JAR no tiene un MIDlet válido.');
@@ -147,6 +259,10 @@ class EngineBridge {
           vendor: metadata['vendor'] as String? ?? '',
           version: metadata['version'] as String? ?? '',
           icon: icon,
+          screenWidth: display.$1,
+          screenHeight: display.$2,
+          sourceSize: stat.size,
+          modifiedMillis: stat.modified.millisecondsSinceEpoch,
         );
       } finally {
         calloc.free(metadataBuffer);
@@ -154,17 +270,36 @@ class EngineBridge {
     });
   }
 
-  Uint8List frame(int handle) {
-    final pointer = calloc<ffi.Uint8>(frameWidth * frameHeight * 4);
+  EngineFrame frame(int handle) {
+    final width = calloc<ffi.Int>();
+    final height = calloc<ffi.Int>();
+    final stride = calloc<ffi.Int>();
+    final sequence = calloc<ffi.Uint64>();
     try {
-      if (_frame(handle, pointer, frameWidth * frameHeight * 4) < 0) {
-        throw StateError('El motor no pudo generar el frame.');
+      final length = _frameInfo(handle, width, height, stride, sequence);
+      if (length <= 0 || width.value <= 0 || height.value <= 0) {
+        throw StateError('El motor devolvió metadatos de video inválidos.');
       }
-      return Uint8List.fromList(
-        pointer.asTypedList(frameWidth * frameHeight * 4),
-      );
+      final pointer = calloc<ffi.Uint8>(length);
+      try {
+        if (_frame(handle, pointer, length) < 0) {
+          throw StateError('El motor no pudo generar el frame.');
+        }
+        return EngineFrame(
+          width: width.value,
+          height: height.value,
+          stride: stride.value,
+          sequence: sequence.value,
+          pixels: Uint8List.fromList(pointer.asTypedList(length)),
+        );
+      } finally {
+        calloc.free(pointer);
+      }
     } finally {
-      calloc.free(pointer);
+      calloc.free(width);
+      calloc.free(height);
+      calloc.free(stride);
+      calloc.free(sequence);
     }
   }
 
@@ -179,50 +314,48 @@ class EngineBridge {
 }
 
 class GameLibraryPage extends StatefulWidget {
-  const GameLibraryPage({super.key});
+  const GameLibraryPage({super.key, this.configDirectory});
+
+  final String? configDirectory;
 
   @override
   State<GameLibraryPage> createState() => _GameLibraryPageState();
 }
 
-class _GameLibraryPageState extends State<GameLibraryPage> {
-  static final Map<LogicalKeyboardKey, int> _keyboardMap = {
-    LogicalKeyboardKey.digit0: 1,
-    LogicalKeyboardKey.numpad0: 1,
-    LogicalKeyboardKey.digit1: 2,
-    LogicalKeyboardKey.numpad1: 2,
-    LogicalKeyboardKey.digit2: 3,
-    LogicalKeyboardKey.numpad2: 3,
-    LogicalKeyboardKey.digit3: 4,
-    LogicalKeyboardKey.numpad3: 4,
-    LogicalKeyboardKey.digit4: 5,
-    LogicalKeyboardKey.numpad4: 5,
-    LogicalKeyboardKey.digit5: 6,
-    LogicalKeyboardKey.numpad5: 6,
-    LogicalKeyboardKey.digit6: 7,
-    LogicalKeyboardKey.numpad6: 7,
-    LogicalKeyboardKey.digit7: 8,
-    LogicalKeyboardKey.numpad7: 8,
-    LogicalKeyboardKey.digit8: 9,
-    LogicalKeyboardKey.numpad8: 9,
-    LogicalKeyboardKey.digit9: 10,
-    LogicalKeyboardKey.numpad9: 10,
-    LogicalKeyboardKey.numpadMultiply: 11,
-    LogicalKeyboardKey.arrowUp: 13,
-    LogicalKeyboardKey.arrowDown: 14,
-    LogicalKeyboardKey.arrowLeft: 15,
-    LogicalKeyboardKey.arrowRight: 16,
-    LogicalKeyboardKey.enter: 17,
-    LogicalKeyboardKey.numpadEnter: 17,
-    LogicalKeyboardKey.space: 17,
-    LogicalKeyboardKey.f1: 18,
-    LogicalKeyboardKey.keyQ: 18,
-    LogicalKeyboardKey.f2: 19,
-    LogicalKeyboardKey.keyE: 19,
-    LogicalKeyboardKey.escape: 20,
-    LogicalKeyboardKey.backspace: 20,
-  };
+enum _AppSection { library, emulator, controls }
 
+class _ControlDefinition {
+  const _ControlDefinition(this.virtualKey, this.label, this.defaultKey);
+
+  final int virtualKey;
+  final String label;
+  final LogicalKeyboardKey defaultKey;
+}
+
+const _controls = <_ControlDefinition>[
+  _ControlDefinition(13, 'Arriba', LogicalKeyboardKey.arrowUp),
+  _ControlDefinition(14, 'Abajo', LogicalKeyboardKey.arrowDown),
+  _ControlDefinition(15, 'Izquierda', LogicalKeyboardKey.arrowLeft),
+  _ControlDefinition(16, 'Derecha', LogicalKeyboardKey.arrowRight),
+  _ControlDefinition(17, 'Aceptar / disparar', LogicalKeyboardKey.enter),
+  _ControlDefinition(18, 'Softkey izquierda', LogicalKeyboardKey.f1),
+  _ControlDefinition(19, 'Softkey derecha', LogicalKeyboardKey.f2),
+  _ControlDefinition(20, 'Atrás / borrar', LogicalKeyboardKey.escape),
+  _ControlDefinition(1, 'Tecla 0', LogicalKeyboardKey.digit0),
+  _ControlDefinition(2, 'Tecla 1', LogicalKeyboardKey.digit1),
+  _ControlDefinition(3, 'Tecla 2', LogicalKeyboardKey.digit2),
+  _ControlDefinition(4, 'Tecla 3', LogicalKeyboardKey.digit3),
+  _ControlDefinition(5, 'Tecla 4', LogicalKeyboardKey.digit4),
+  _ControlDefinition(6, 'Tecla 5', LogicalKeyboardKey.digit5),
+  _ControlDefinition(7, 'Tecla 6', LogicalKeyboardKey.digit6),
+  _ControlDefinition(8, 'Tecla 7', LogicalKeyboardKey.digit7),
+  _ControlDefinition(9, 'Tecla 8', LogicalKeyboardKey.digit8),
+  _ControlDefinition(10, 'Tecla 9', LogicalKeyboardKey.digit9),
+  _ControlDefinition(11, 'Asterisco', LogicalKeyboardKey.numpadMultiply),
+  _ControlDefinition(12, 'Numeral', LogicalKeyboardKey.keyR),
+];
+
+class _GameLibraryPageState extends State<GameLibraryPage> {
   EngineBridge? _bridge;
   List<GameEntry> _games = const [];
   String? _directory;
@@ -233,32 +366,55 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
   ui.Image? _frameImage;
   Timer? _frameTimer;
   bool _decodingFrame = false;
-  final FocusNode _gameFocus = FocusNode(debugLabel: 'J2ME game controls');
   final Set<LogicalKeyboardKey> _pressedKeys = {};
+  late Map<int, LogicalKeyboardKey> _bindings;
+  _AppSection _section = _AppSection.library;
+  int _frameWidth = 240;
+  int _frameHeight = 320;
+  int _frameSequence = 0;
+  bool _audioAvailable = false;
+  bool _capturingKey = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _bindings = {
+      for (final control in _controls) control.virtualKey: control.defaultKey,
+    };
+    HardwareKeyboard.instance.addHandler(_handleKeyboardEvent);
+    unawaited(_loadBindings());
+    _restoreLibrary();
+  }
 
   @override
   void dispose() {
     _frameTimer?.cancel();
+    _releaseAllKeys();
     if (_handle != null) {
       _bridge?.close(_handle!);
     }
     _frameImage?.dispose();
-    _gameFocus.dispose();
+    HardwareKeyboard.instance.removeHandler(_handleKeyboardEvent);
     super.dispose();
   }
 
-  KeyEventResult _handleKeyboardEvent(FocusNode node, KeyEvent event) {
-    var virtualKey = _keyboardMap[event.logicalKey];
-    if (virtualKey == null && event.character == '*') virtualKey = 11;
-    if (virtualKey == null && event.character == '#') virtualKey = 12;
-    if (virtualKey == null || _handle == null) return KeyEventResult.ignored;
+  bool _handleKeyboardEvent(KeyEvent event) {
+    if (_capturingKey) return false;
+    int? virtualKey;
+    for (final entry in _bindings.entries) {
+      if (entry.value == event.logicalKey) {
+        virtualKey = entry.key;
+        break;
+      }
+    }
+    if (virtualKey == null || _handle == null) return false;
 
     if (event is KeyDownEvent && _pressedKeys.add(event.logicalKey)) {
       _sendKey(virtualKey, true);
     } else if (event is KeyUpEvent && _pressedKeys.remove(event.logicalKey)) {
       _sendKey(virtualKey, false);
     }
-    return KeyEventResult.handled;
+    return true;
   }
 
   void _sendKey(int key, bool pressed) {
@@ -266,6 +422,121 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
     if (handle == null) return;
     if (_bridge!.key(handle, key, pressed) < 0 && mounted) {
       setState(() => _status = 'El juego rechazó la entrada del control.');
+    }
+  }
+
+  String get _configRoot {
+    if (widget.configDirectory != null) return widget.configDirectory!;
+    final configRoot = Platform.environment['XDG_CONFIG_HOME'] ??
+        '${Platform.environment['HOME'] ?? Directory.current.path}/.config';
+    return '$configRoot/j2me-revival';
+  }
+
+  File get _bindingsFile => File('$_configRoot/keymap.json');
+  File get _libraryFile => File('$_configRoot/library.json');
+
+  void _restoreLibrary() {
+    try {
+      final file = _libraryFile;
+      if (!file.existsSync()) return;
+      final value = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+      final directory = value['directory'] as String?;
+      if (directory == null || !Directory(directory).existsSync()) return;
+      final cachedGames = (value['games'] as List<dynamic>? ?? const [])
+          .map((item) => GameEntry.fromJson(item as Map<String, dynamic>))
+          .where((game) => File(game.path).existsSync())
+          .toList(growable: false);
+      _directory = directory;
+      _games = cachedGames;
+      _status = cachedGames.isEmpty
+          ? 'Carpeta restaurada. Pulsa actualizar para buscar juegos.'
+          : '${cachedGames.length} ${cachedGames.length == 1 ? 'juego restaurado' : 'juegos restaurados'}';
+    } catch (error) {
+      _status = 'No se pudo restaurar la biblioteca: $error';
+    }
+  }
+
+  Future<void> _saveLibrary() async {
+    if (_directory == null) return;
+    final file = _libraryFile;
+    await file.parent.create(recursive: true);
+    await file.writeAsString(jsonEncode({
+      'directory': _directory,
+      'games': _games.map((game) => game.toJson()).toList(growable: false),
+    }));
+  }
+
+  Future<void> _loadBindings() async {
+    try {
+      final file = _bindingsFile;
+      if (!await file.exists()) return;
+      final values =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      if (!mounted) return;
+      setState(() {
+        for (final entry in values.entries) {
+          final virtualKey = int.tryParse(entry.key);
+          final keyId = entry.value is int ? entry.value as int : null;
+          if (virtualKey != null && keyId != null) {
+            _bindings[virtualKey] = LogicalKeyboardKey(keyId);
+          }
+        }
+      });
+    } catch (_) {
+      // A corrupt preferences file must never prevent the emulator from opening.
+    }
+  }
+
+  Future<void> _saveBindings() async {
+    final file = _bindingsFile;
+    await file.parent.create(recursive: true);
+    await file.writeAsString(jsonEncode({
+      for (final entry in _bindings.entries)
+        entry.key.toString(): entry.value.keyId,
+    }));
+  }
+
+  Future<void> _remapControl(_ControlDefinition control) async {
+    _releaseAllKeys();
+    _capturingKey = true;
+    final key = await showDialog<LogicalKeyboardKey>(
+      context: context,
+      barrierDismissible: true,
+      builder: (context) => _KeyCaptureDialog(control: control),
+    );
+    _capturingKey = false;
+    if (key == null || !mounted) return;
+    setState(() {
+      final previousKey = _bindings[control.virtualKey]!;
+      int? collision;
+      for (final entry in _bindings.entries) {
+        if (entry.key != control.virtualKey && entry.value == key) {
+          collision = entry.key;
+          break;
+        }
+      }
+      if (collision != null) _bindings[collision] = previousKey;
+      _bindings[control.virtualKey] = key;
+    });
+    await _saveBindings();
+  }
+
+  Future<void> _resetBindings() async {
+    setState(() {
+      _bindings = {
+        for (final control in _controls) control.virtualKey: control.defaultKey,
+      };
+    });
+    await _saveBindings();
+  }
+
+  void _releaseAllKeys() {
+    final pressed = List<LogicalKeyboardKey>.from(_pressedKeys);
+    _pressedKeys.clear();
+    for (final logicalKey in pressed) {
+      for (final entry in _bindings.entries) {
+        if (entry.value == logicalKey) _sendKey(entry.key, false);
+      }
     }
   }
 
@@ -278,6 +549,7 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
   }
 
   Future<void> _scanDirectory(String directoryPath) async {
+    final cachedByPath = {for (final game in _games) game.path: game};
     setState(() {
       _directory = directoryPath;
       _games = const [];
@@ -298,14 +570,27 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
       jarFiles.sort((a, b) => a.path.compareTo(b.path));
       final games = <GameEntry>[];
       for (final file in jarFiles) {
+        final stat = await file.stat();
+        final cached = cachedByPath[file.path];
+        if (cached != null &&
+            cached.sourceSize == stat.size &&
+            cached.modifiedMillis == stat.modified.millisecondsSinceEpoch) {
+          games.add(cached);
+          continue;
+        }
         try {
           games.add(bridge.inspectGame(file.path));
         } catch (_) {
+          final display = _inferDisplayProfile(file.path);
           games.add(
             GameEntry(
               path: file.path,
               name: _fileName(file.path),
               isValid: false,
+              screenWidth: display.$1,
+              screenHeight: display.$2,
+              sourceSize: stat.size,
+              modifiedMillis: stat.modified.millisecondsSinceEpoch,
             ),
           );
         }
@@ -318,6 +603,7 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
             ? 'No se encontraron archivos JAR en esta carpeta.'
             : '${games.length} ${games.length == 1 ? 'juego encontrado' : 'juegos encontrados'}';
       });
+      await _saveLibrary();
     } catch (error) {
       if (!mounted) return;
       setState(() => _status = 'No se pudo escanear la carpeta: $error');
@@ -332,12 +618,15 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
       return;
     }
     _frameTimer?.cancel();
+    _releaseAllKeys();
     if (_handle != null) {
       _bridge?.close(_handle!);
+      _handle = null;
     }
     try {
       final bridge = _bridge ??= EngineBridge();
-      final handle = bridge.open(game.path);
+      final handle =
+          bridge.openSized(game.path, game.screenWidth, game.screenHeight);
       if (handle == 0) throw StateError('El motor no pudo abrir el JAR.');
       if (bridge.start(handle) < 0) {
         bridge.close(handle);
@@ -346,12 +635,18 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
       setState(() {
         _handle = handle;
         _selectedGame = game;
+        _frameImage?.dispose();
+        _frameImage = null;
+        _frameWidth = game.screenWidth;
+        _frameHeight = game.screenHeight;
+        _frameSequence = 0;
+        _audioAvailable = bridge.audioAvailable(handle);
+        _section = _AppSection.emulator;
         _status = 'Ejecutando ${game.name}';
       });
-      _gameFocus.requestFocus();
       await _refreshFrame();
       _frameTimer = Timer.periodic(
-        const Duration(milliseconds: 50),
+        const Duration(milliseconds: 16),
         (_) => _refreshFrame(),
       );
     } catch (error) {
@@ -363,12 +658,24 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
     if (_handle == null || _decodingFrame) return;
     _decodingFrame = true;
     try {
-      final pixels = _bridge!.frame(_handle!);
+      final handle = _handle!;
+      if (_bridge!.state(handle) == 4) {
+        _frameTimer?.cancel();
+        final error = _bridge!.lastError(handle);
+        if (mounted) {
+          setState(() => _status = error.isEmpty
+              ? 'El motor detuvo la ejecución.'
+              : 'Frontera de ejecución: $error');
+        }
+        return;
+      }
+      final frame = _bridge!.frame(handle);
+      if (_frameImage != null && frame.sequence == _frameSequence) return;
       final completer = Completer<ui.Image>();
       ui.decodeImageFromPixels(
-        pixels,
-        frameWidth,
-        frameHeight,
+        frame.pixels,
+        frame.width,
+        frame.height,
         ui.PixelFormat.rgba8888,
         completer.complete,
       );
@@ -380,6 +687,9 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
       setState(() {
         _frameImage?.dispose();
         _frameImage = nextImage;
+        _frameWidth = frame.width;
+        _frameHeight = frame.height;
+        _frameSequence = frame.sequence;
       });
     } catch (error) {
       _frameTimer?.cancel();
@@ -393,64 +703,131 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Row(
-          mainAxisSize: MainAxisSize.min,
+        title: Row(
           children: [
-            Icon(Icons.phone_android_rounded),
-            SizedBox(width: 10),
-            Text('J2ME Revival'),
+            const Icon(Icons.phone_android_rounded),
+            const SizedBox(width: 10),
+            const Text('J2ME Revival'),
+            if (_selectedGame != null) ...[
+              const SizedBox(width: 12),
+              Text(
+                '• ${_selectedGame!.name}',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ],
           ],
         ),
       ),
-      body: Focus(
-        focusNode: _gameFocus,
-        autofocus: true,
-        onKeyEvent: _handleKeyboardEvent,
-        child: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _LibraryHeader(
-                  directory: _directory,
-                  status: _status,
-                  scanning: _scanning,
-                  onChooseDirectory: _chooseDirectory,
-                  onRescan: _directory == null
-                      ? null
-                      : () => _scanDirectory(_directory!),
-                ),
-                const SizedBox(height: 18),
-                Expanded(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (_selectedGame != null) ...[
-                        _EmulatorPanel(
-                          game: _selectedGame!,
-                          image: _frameImage,
-                          onKeyChanged: _sendKey,
-                          onRequestFocus: _gameFocus.requestFocus,
-                        ),
-                        const SizedBox(width: 18),
-                      ],
-                      Expanded(
-                        child: _GameGrid(
-                          games: _games,
-                          scanning: _scanning,
-                          onPlay: _play,
-                        ),
+      body: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final compact = constraints.maxWidth < 760;
+            final content = _buildSection();
+            if (compact) {
+              return Column(
+                children: [
+                  Expanded(child: content),
+                  NavigationBar(
+                    selectedIndex: _section.index,
+                    onDestinationSelected: (value) =>
+                        setState(() => _section = _AppSection.values[value]),
+                    destinations: const [
+                      NavigationDestination(
+                        icon: Icon(Icons.grid_view_rounded),
+                        label: 'Biblioteca',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.smartphone_rounded),
+                        label: 'Emulador',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.keyboard_rounded),
+                        label: 'Controles',
                       ),
                     ],
                   ),
+                ],
+              );
+            }
+            return Row(
+              children: [
+                NavigationRail(
+                  selectedIndex: _section.index,
+                  labelType: NavigationRailLabelType.all,
+                  onDestinationSelected: (value) =>
+                      setState(() => _section = _AppSection.values[value]),
+                  destinations: const [
+                    NavigationRailDestination(
+                      icon: Icon(Icons.grid_view_rounded),
+                      label: Text('Biblioteca'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.smartphone_rounded),
+                      label: Text('Emulador'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.keyboard_rounded),
+                      label: Text('Controles'),
+                    ),
+                  ],
                 ),
+                const VerticalDivider(width: 1),
+                Expanded(child: content),
               ],
-            ),
-          ),
+            );
+          },
         ),
       ),
     );
+  }
+
+  Widget _buildSection() {
+    switch (_section) {
+      case _AppSection.library:
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _LibraryHeader(
+                directory: _directory,
+                status: _status,
+                scanning: _scanning,
+                onChooseDirectory: _chooseDirectory,
+                onRescan: _directory == null
+                    ? null
+                    : () => _scanDirectory(_directory!),
+              ),
+              const SizedBox(height: 18),
+              Expanded(
+                child: _GameGrid(
+                  games: _games,
+                  scanning: _scanning,
+                  onPlay: _play,
+                ),
+              ),
+            ],
+          ),
+        );
+      case _AppSection.emulator:
+        return _EmulatorWorkspace(
+          game: _selectedGame,
+          image: _frameImage,
+          frameWidth: _frameWidth,
+          frameHeight: _frameHeight,
+          frameSequence: _frameSequence,
+          audioAvailable: _audioAvailable,
+          status: _status,
+          onKeyChanged: _sendKey,
+          onOpenLibrary: () => setState(() => _section = _AppSection.library),
+        );
+      case _AppSection.controls:
+        return _ControlsPage(
+          bindings: _bindings,
+          onRemap: _remapControl,
+          onReset: _resetBindings,
+        );
+    }
   }
 }
 
@@ -654,135 +1031,195 @@ class _GameArtwork extends StatelessWidget {
   }
 }
 
-class _EmulatorPanel extends StatelessWidget {
-  const _EmulatorPanel({
+class _EmulatorWorkspace extends StatelessWidget {
+  const _EmulatorWorkspace({
     required this.game,
     required this.image,
+    required this.frameWidth,
+    required this.frameHeight,
+    required this.frameSequence,
+    required this.audioAvailable,
+    required this.status,
     required this.onKeyChanged,
-    required this.onRequestFocus,
+    required this.onOpenLibrary,
   });
 
-  final GameEntry game;
+  final GameEntry? game;
   final ui.Image? image;
+  final int frameWidth;
+  final int frameHeight;
+  final int frameSequence;
+  final bool audioAvailable;
+  final String status;
   final void Function(int key, bool pressed) onKeyChanged;
-  final VoidCallback onRequestFocus;
+  final VoidCallback onOpenLibrary;
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: 330,
-      child: Card(
-        margin: EdgeInsets.zero,
-        child: Padding(
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            children: [
-              Text(
-                game.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              const SizedBox(height: 16),
-              Expanded(
-                child: Center(
-                  child: AspectRatio(
-                    aspectRatio: frameWidth / frameHeight,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: Colors.black,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: image == null
-                          ? const Center(child: CircularProgressIndicator())
-                          : ClipRRect(
-                              borderRadius: BorderRadius.circular(9),
-                              child: CustomPaint(
-                                painter: _FramePainter(image!),
-                                size: const Size(
-                                    frameWidth * 1.0, frameHeight * 1.0),
-                              ),
-                            ),
-                    ),
+    if (game == null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.smartphone_rounded, size: 88),
+            const SizedBox(height: 16),
+            Text('Ningún juego en ejecución',
+                style: Theme.of(context).textTheme.headlineSmall),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: onOpenLibrary,
+              icon: const Icon(Icons.grid_view_rounded),
+              label: const Text('Abrir biblioteca'),
+            ),
+          ],
+        ),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final horizontal = constraints.maxWidth >= 820;
+        final screen = _DeviceScreen(
+          image: image,
+          width: frameWidth,
+          height: frameHeight,
+        );
+        final controls = _GameControls(onKeyChanged: onKeyChanged);
+        final header = _SessionHeader(
+          game: game!,
+          width: frameWidth,
+          height: frameHeight,
+          sequence: frameSequence,
+          audioAvailable: audioAvailable,
+          status: status,
+        );
+        if (horizontal) {
+          return Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              children: [
+                header,
+                const SizedBox(height: 16),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Expanded(child: screen),
+                      const SizedBox(width: 20),
+                      SizedBox(width: 300, child: controls),
+                    ],
                   ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  _J2MEKeyButton(
-                    label: 'S1',
-                    tooltip: 'Softkey izquierda (F1)',
-                    virtualKey: 18,
-                    onChanged: onKeyChanged,
-                    onFocus: onRequestFocus,
-                  ),
-                  _J2MEKeyButton(
-                    icon: Icons.arrow_drop_up_rounded,
-                    tooltip: 'Arriba',
-                    virtualKey: 13,
-                    onChanged: onKeyChanged,
-                    onFocus: onRequestFocus,
-                  ),
-                  _J2MEKeyButton(
-                    icon: Icons.backspace_outlined,
-                    tooltip: 'Atrás / borrar (Esc)',
-                    virtualKey: 20,
-                    onChanged: onKeyChanged,
-                    onFocus: onRequestFocus,
-                  ),
-                  _J2MEKeyButton(
-                    label: 'S2',
-                    tooltip: 'Softkey derecha (F2)',
-                    virtualKey: 19,
-                    onChanged: onKeyChanged,
-                    onFocus: onRequestFocus,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  _J2MEKeyButton(
-                    icon: Icons.arrow_left_rounded,
-                    tooltip: 'Izquierda',
-                    virtualKey: 15,
-                    onChanged: onKeyChanged,
-                    onFocus: onRequestFocus,
-                  ),
-                  _J2MEKeyButton(
-                    icon: Icons.arrow_drop_down_rounded,
-                    tooltip: 'Abajo',
-                    virtualKey: 14,
-                    onChanged: onKeyChanged,
-                    onFocus: onRequestFocus,
-                  ),
-                  _J2MEKeyButton(
-                    label: 'OK',
-                    tooltip: 'Aceptar (Enter)',
-                    virtualKey: 17,
-                    emphasized: true,
-                    onChanged: onKeyChanged,
-                    onFocus: onRequestFocus,
-                  ),
-                  _J2MEKeyButton(
-                    icon: Icons.arrow_right_rounded,
-                    tooltip: 'Derecha',
-                    virtualKey: 16,
-                    onChanged: onKeyChanged,
-                    onFocus: onRequestFocus,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Flechas · Enter · F1/F2 · Esc',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
+              ],
+            ),
+          );
+        }
+        return SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            children: [
+              header,
+              const SizedBox(height: 16),
+              SizedBox(height: constraints.maxHeight * .62, child: screen),
+              const SizedBox(height: 16),
+              controls,
             ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _SessionHeader extends StatelessWidget {
+  const _SessionHeader({
+    required this.game,
+    required this.width,
+    required this.height,
+    required this.sequence,
+    required this.audioAvailable,
+    required this.status,
+  });
+
+  final GameEntry game;
+  final int width;
+  final int height;
+  final int sequence;
+  final bool audioAvailable;
+  final String status;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+        child: Row(
+          children: [
+            if (game.icon != null)
+              Image.memory(game.icon!,
+                  width: 42, height: 42, fit: BoxFit.contain),
+            if (game.icon != null) const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(game.name,
+                      style: Theme.of(context).textTheme.titleMedium),
+                  Text('$width × $height  •  frame $sequence',
+                      style: Theme.of(context).textTheme.bodySmall),
+                  if (status.startsWith('Frontera') ||
+                      status.startsWith('Error'))
+                    Text(
+                      status,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                    ),
+                ],
+              ),
+            ),
+            Icon(audioAvailable
+                ? Icons.volume_up_rounded
+                : Icons.volume_off_rounded),
+            const SizedBox(width: 8),
+            Text(audioAvailable ? 'Audio activo' : 'Audio no disponible'),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DeviceScreen extends StatelessWidget {
+  const _DeviceScreen(
+      {required this.image, required this.width, required this.height});
+
+  final ui.Image? image;
+  final int width;
+  final int height;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: const Color(0xFF292631),
+          borderRadius: BorderRadius.circular(28),
+          border: Border.all(color: Colors.white12),
+          boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 28)],
+        ),
+        child: AspectRatio(
+          aspectRatio: width / height,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: ColoredBox(
+              color: Colors.black,
+              child: image == null
+                  ? const Center(child: CircularProgressIndicator())
+                  : CustomPaint(painter: _FramePainter(image!)),
+            ),
           ),
         ),
       ),
@@ -790,23 +1227,189 @@ class _EmulatorPanel extends StatelessWidget {
   }
 }
 
+class _GameControls extends StatelessWidget {
+  const _GameControls({required this.onKeyChanged});
+
+  final void Function(int key, bool pressed) onKeyChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget key(
+        {String? label,
+        IconData? icon,
+        required int code,
+        bool strong = false}) {
+      return _J2MEKeyButton(
+        label: label,
+        icon: icon,
+        virtualKey: code,
+        emphasized: strong,
+        onChanged: onKeyChanged,
+      );
+    }
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('Controles del teléfono',
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 16),
+            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+              key(label: 'S1', code: 18),
+              key(label: 'BORRAR', code: 20),
+              key(label: 'S2', code: 19),
+            ]),
+            const SizedBox(height: 12),
+            key(icon: Icons.keyboard_arrow_up_rounded, code: 13),
+            Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              key(icon: Icons.keyboard_arrow_left_rounded, code: 15),
+              const SizedBox(width: 10),
+              key(label: 'OK', code: 17, strong: true),
+              const SizedBox(width: 10),
+              key(icon: Icons.keyboard_arrow_right_rounded, code: 16),
+            ]),
+            key(icon: Icons.keyboard_arrow_down_rounded, code: 14),
+            const SizedBox(height: 12),
+            Text(
+                'El teclado funciona en toda la ventana, incluso después de hacer clic.',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodySmall),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ControlsPage extends StatelessWidget {
+  const _ControlsPage(
+      {required this.bindings, required this.onRemap, required this.onReset});
+
+  final Map<int, LogicalKeyboardKey> bindings;
+  final ValueChanged<_ControlDefinition> onRemap;
+  final VoidCallback onReset;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(children: [
+            Expanded(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                  Text('Asignación del teclado',
+                      style: Theme.of(context).textTheme.headlineSmall),
+                  const SizedBox(height: 4),
+                  const Text(
+                      'Pulsa una asignación y luego la tecla física que quieras usar.'),
+                ])),
+            OutlinedButton.icon(
+                onPressed: onReset,
+                icon: const Icon(Icons.restart_alt_rounded),
+                label: const Text('Restaurar')),
+          ]),
+          const SizedBox(height: 18),
+          Expanded(
+            child: GridView.builder(
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 360,
+                mainAxisExtent: 74,
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+              ),
+              itemCount: _controls.length,
+              itemBuilder: (context, index) {
+                final control = _controls[index];
+                final key = bindings[control.virtualKey] ?? control.defaultKey;
+                return Card(
+                  margin: EdgeInsets.zero,
+                  child: ListTile(
+                    title: Text(control.label),
+                    trailing: FilledButton.tonal(
+                      onPressed: () => onRemap(control),
+                      child: Text(_keyLabel(key)),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _KeyCaptureDialog extends StatefulWidget {
+  const _KeyCaptureDialog({required this.control});
+  final _ControlDefinition control;
+
+  @override
+  State<_KeyCaptureDialog> createState() => _KeyCaptureDialogState();
+}
+
+class _KeyCaptureDialogState extends State<_KeyCaptureDialog> {
+  final FocusNode _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _focus.requestFocus());
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return KeyboardListener(
+      focusNode: _focus,
+      onKeyEvent: (event) {
+        if (event is KeyDownEvent) Navigator.of(context).pop(event.logicalKey);
+      },
+      child: AlertDialog(
+        icon: const Icon(Icons.keyboard_rounded, size: 38),
+        title: Text('Asignar ${widget.control.label}'),
+        content: const Text('Pulsa ahora la tecla que quieres usar.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancelar'))
+        ],
+      ),
+    );
+  }
+}
+
+String _keyLabel(LogicalKeyboardKey key) {
+  if (key.keyLabel.isNotEmpty) return key.keyLabel;
+  return key.debugName ?? 'Tecla ${key.keyId}';
+}
+
 class _J2MEKeyButton extends StatefulWidget {
   const _J2MEKeyButton({
     this.label,
     this.icon,
-    this.tooltip,
     required this.virtualKey,
     required this.onChanged,
-    required this.onFocus,
     this.emphasized = false,
   }) : assert(label != null || icon != null);
 
   final String? label;
   final IconData? icon;
-  final String? tooltip;
   final int virtualKey;
   final void Function(int key, bool pressed) onChanged;
-  final VoidCallback onFocus;
   final bool emphasized;
 
   @override
@@ -819,7 +1422,6 @@ class _J2MEKeyButtonState extends State<_J2MEKeyButton> {
   void _setPressed(bool pressed) {
     if (_pressed == pressed) return;
     setState(() => _pressed = pressed);
-    widget.onFocus();
     widget.onChanged(widget.virtualKey, pressed);
   }
 
@@ -848,7 +1450,7 @@ class _J2MEKeyButtonState extends State<_J2MEKeyButton> {
           : Icon(widget.icon, size: 25),
     );
     return Tooltip(
-      message: widget.tooltip ?? widget.label ?? '',
+      message: widget.label ?? '',
       child: Listener(
         behavior: HitTestBehavior.opaque,
         onPointerDown: (_) => _setPressed(true),
@@ -884,6 +1486,12 @@ String _fileName(String path) {
   return name.toLowerCase().endsWith('.jar')
       ? name.substring(0, name.length - 4)
       : name;
+}
+
+(int, int) _inferDisplayProfile(String path) {
+  final normalized = path.toLowerCase().replaceAll('-', '_');
+  if (normalized.contains('5800')) return (640, 360);
+  return (240, 320);
 }
 
 void main() {

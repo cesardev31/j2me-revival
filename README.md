@@ -40,9 +40,9 @@ Flutter u otra interfaz
 Java ME API -> framebuffer -> renderer -> filters -> scaling -> RGBA -> UI
 ```
 
-Flutter será un consumidor del motor: únicamente enviará comandos y mostrará
-frames RGBA o reproducirá buffers PCM. El puente FFI se implementará como un
-adaptador y no formará parte del dominio del emulador.
+Flutter consume el motor mediante FFI: envía comandos, presenta frames RGBA y,
+en Linux, conecta el PCM del motor con el adaptador de audio SDL. El puente se
+mantiene como un adaptador y no forma parte del dominio del emulador.
 
 ## Estructura
 
@@ -68,7 +68,7 @@ repositorio.
 
 - Go 1.24 o superior.
 - Linux: SDL2 y sus cabeceras de desarrollo para la vista previa (`sdl2`).
-- Flutter estable (solo cuando comience el frontend).
+- Flutter estable para compilar la interfaz de escritorio.
 
 ## Comandos
 
@@ -119,6 +119,22 @@ En Linux, el adaptador usa XWayland automáticamente cuando detecta una sesión
 Wayland con `DISPLAY`, evitando fallos conocidos de plugins `libdecor`. Para
 probar explícitamente el backend nativo puede usarse
 `SDL_VIDEODRIVER=wayland`; cualquier elección explícita tiene prioridad.
+
+La aplicación Flutter ofrece una biblioteca de JAR, una sesión de emulación
+adaptable al tamaño de la ventana y una pantalla separada para reasignar todas
+las teclas Java ME. En Linux se ejecuta desde su directorio así:
+
+```bash
+cd frontend/flutter
+flutter run -d linux
+```
+
+Las asignaciones se guardan en
+`$XDG_CONFIG_HOME/j2me-revival/keymap.json` (o en
+`~/.config/j2me-revival/keymap.json`). La carpeta seleccionada y el catálogo
+cacheado —incluidos manifiesto, icono y perfil de pantalla— se conservan en
+`library.json` dentro del mismo directorio. El puente y `libj2me_ffi.so` se
+compilan y empaquetan automáticamente con la aplicación.
 
 ## Configuración
 

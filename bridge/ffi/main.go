@@ -18,16 +18,21 @@ import (
 
 	"github.com/j2me-revival/j2me-revival/api"
 	jararchive "github.com/j2me-revival/j2me-revival/internal/archive/jar"
+	engineaudio "github.com/j2me-revival/j2me-revival/internal/audio"
 	"github.com/j2me-revival/j2me-revival/internal/emulator/bootstrap"
+	linuxsdl "github.com/j2me-revival/j2me-revival/internal/platform/linux/sdl"
 )
 
 type runtime struct {
 	mu      sync.Mutex
 	session *bootstrap.Session
+	audio   *linuxsdl.AudioSink
 	cancel  context.CancelFunc
 	done    chan struct{}
 	state   api.LifecycleState
+	frame   api.Frame
 	err     string
+	cleanup sync.Once
 }
 
 var runtimes = struct {
@@ -130,19 +135,69 @@ func copyBytes(contents []byte, destination unsafe.Pointer, capacity uint64, ter
 
 //export J2ME_Open
 func J2ME_Open(path *C.char) C.uint64_t {
+	return openRuntime(path, 240, 320)
+}
+
+//export J2ME_OpenSized
+func J2ME_OpenSized(path *C.char, width, height C.int) C.uint64_t {
+	return openRuntime(path, int(width), int(height))
+}
+
+func openRuntime(path *C.char, width, height int) C.uint64_t {
 	if path == nil {
 		return 0
 	}
-	session, err := bootstrap.OpenSession(context.Background(), C.GoString(path), 100_000)
+	if width <= 0 || height <= 0 || width > 2048 || height > 2048 {
+		return 0
+	}
+	audio, audioErr := linuxsdl.NewAudioSink()
+	var sink engineaudio.Sink = engineaudio.DiscardSink{}
+	if audioErr == nil {
+		sink = audio
+	}
+	session, err := bootstrap.OpenSessionWithDisplay(context.Background(), C.GoString(path), 100_000, width, height, sink)
 	if err != nil {
+		if audio != nil {
+			audio.Close()
+		}
 		return 0
 	}
 	runtimes.Lock()
 	runtimes.next++
 	id := runtimes.next
-	runtimes.items[id] = &runtime{session: session, state: api.StateLoaded}
+	r := &runtime{session: session, audio: audio, state: api.StateLoaded}
+	if audioErr != nil {
+		r.err = "audio desactivado: " + audioErr.Error()
+	}
+	runtimes.items[id] = r
 	runtimes.Unlock()
 	return C.uint64_t(id)
+}
+
+//export J2ME_FrameInfo
+func J2ME_FrameInfo(id C.uint64_t, width, height, stride *C.int, sequence *C.uint64_t) C.int {
+	r, ok := getRuntime(uint64(id))
+	if !ok {
+		return -1
+	}
+	frame, err := currentFrame(r)
+	if err != nil {
+		setError(r, err)
+		return -1
+	}
+	if width != nil {
+		*width = C.int(frame.Width)
+	}
+	if height != nil {
+		*height = C.int(frame.Height)
+	}
+	if stride != nil {
+		*stride = C.int(frame.Stride)
+	}
+	if sequence != nil {
+		*sequence = C.uint64_t(frame.Sequence)
+	}
+	return C.int(len(frame.Pixels))
 }
 
 //export J2ME_Start
@@ -203,12 +258,33 @@ func J2ME_Frame(id C.uint64_t, destination *C.uint8_t, capacity C.uint64_t) C.in
 	if !ok || destination == nil {
 		return -1
 	}
-	frame, err := r.session.Snapshot()
+	frame, err := currentFrame(r)
 	if err != nil || uint64(len(frame.Pixels)) > uint64(capacity) {
 		return -1
 	}
 	copy(unsafe.Slice((*byte)(unsafe.Pointer(destination)), int(capacity)), frame.Pixels)
 	return C.int(frame.Sequence)
+}
+
+func currentFrame(r *runtime) (api.Frame, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for {
+		select {
+		case frame := <-r.session.Frames():
+			r.frame = frame
+		default:
+			if len(r.frame.Pixels) != 0 {
+				return r.frame, nil
+			}
+			frame, err := r.session.Snapshot()
+			if err != nil {
+				return api.Frame{}, err
+			}
+			r.frame = frame
+			return frame, nil
+		}
+	}
 }
 
 //export J2ME_Key
@@ -229,6 +305,30 @@ func J2ME_Key(id C.uint64_t, key C.int, pressed C.int) C.int {
 		return -1
 	}
 	return 0
+}
+
+//export J2ME_AudioAvailable
+func J2ME_AudioAvailable(id C.uint64_t) C.int {
+	r, ok := getRuntime(uint64(id))
+	if !ok {
+		return -1
+	}
+	if r.audio == nil {
+		return 0
+	}
+	return 1
+}
+
+//export J2ME_State
+func J2ME_State(id C.uint64_t) C.int {
+	r, ok := getRuntime(uint64(id))
+	if !ok {
+		return -1
+	}
+	r.mu.Lock()
+	state := r.state
+	r.mu.Unlock()
+	return C.int(state)
 }
 
 //export J2ME_LastError
@@ -266,13 +366,32 @@ func J2ME_Close(id C.uint64_t) C.int {
 	done := r.done
 	r.mu.Unlock()
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		default:
+			go func() {
+				<-done
+				_ = cleanupRuntime(r)
+			}()
+			return 0
+		}
 	}
-	if err := r.session.Close(); err != nil {
+	if err := cleanupRuntime(r); err != nil {
 		setError(r, err)
 		return -1
 	}
 	return 0
+}
+
+func cleanupRuntime(r *runtime) error {
+	var closeErr error
+	r.cleanup.Do(func() {
+		closeErr = r.session.Close()
+		if r.audio != nil {
+			r.audio.Close()
+		}
+	})
+	return closeErr
 }
 
 func getRuntime(id uint64) (*runtime, bool) {

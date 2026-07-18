@@ -33,6 +33,8 @@ type Frame struct {
 	hasResult        bool
 	initializesClass string
 	decoded          []cachedInstruction
+	callerPC         uint32
+	callerPCValid    bool
 }
 
 // NewFrame creates a checked frame and places arguments in consecutive locals.

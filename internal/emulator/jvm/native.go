@@ -83,8 +83,18 @@ func NewCLDCNatives(properties map[string]string) *NativeRegistry {
 
 // NewCLDCNativesWithClock creates the host library with explicit time semantics.
 func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeRegistry {
+	return NewCLDCNativesWithDisplay(properties, clock, 240, 320)
+}
+
+// NewCLDCNativesWithDisplay creates the host library for a concrete Java ME
+// display profile. Canvas dimensions must match the framebuffer owned by the
+// host so games can lay out and clip their graphics correctly.
+func NewCLDCNativesWithDisplay(properties map[string]string, clock Clock, displayWidth, displayHeight int) *NativeRegistry {
 	if clock == nil {
 		clock = fixedClock{}
+	}
+	if displayWidth <= 0 || displayHeight <= 0 {
+		displayWidth, displayHeight = 240, 320
 	}
 	registry := NewNativeRegistry()
 	register := func(key MethodKey, method NativeMethod) {
@@ -94,6 +104,13 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		return NativeResult{}, nil
 	}
 	register(MethodKey{"java/lang/Object", "<init>", "()V"}, noOpConstructor)
+	register(MethodKey{"java/lang/Throwable", "<init>", "()V"}, noOpConstructor)
+	register(MethodKey{"java/lang/Throwable", "printStackTrace", "()V"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
+		// CLDC devices commonly omit a writable stderr stream. Applications use
+		// printStackTrace for diagnostics inside catch blocks, so it must not
+		// become a second failure while handling the original exception.
+		return NativeResult{}, nil
+	})
 	register(MethodKey{"java/lang/Object", "equals", "(Ljava/lang/Object;)Z"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		other, _ := arguments[0].Reference()
 		result := int32(0)
@@ -363,10 +380,10 @@ func NewCLDCNativesWithClock(properties map[string]string, clock Clock) *NativeR
 		return NativeResult{}, nil
 	})
 	register(MethodKey{"javax/microedition/lcdui/Canvas", "getWidth", "()I"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
-		return NativeResult{Value: IntValue(240), HasValue: true}, nil
+		return NativeResult{Value: IntValue(int32(displayWidth)), HasValue: true}, nil
 	})
 	register(MethodKey{"javax/microedition/lcdui/Canvas", "getHeight", "()I"}, func(context.Context, *Machine, Reference, []Value) (NativeResult, error) {
-		return NativeResult{Value: IntValue(320), HasValue: true}, nil
+		return NativeResult{Value: IntValue(int32(displayHeight)), HasValue: true}, nil
 	})
 	register(MethodKey{"javax/microedition/lcdui/Display", "getDisplay", "(Ljavax/microedition/midlet/MIDlet;)Ljavax/microedition/lcdui/Display;"}, func(_ context.Context, machine *Machine, _ Reference, _ []Value) (NativeResult, error) {
 		display, err := machine.Heap.AllocateObject("javax/microedition/lcdui/Display")

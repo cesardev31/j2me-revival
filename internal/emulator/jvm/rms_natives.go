@@ -131,15 +131,23 @@ func recordSlice(machine *Machine, arguments []Value) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	contents, err := machine.Heap.ByteArray(reference)
-	if err != nil {
-		return nil, err
-	}
 	offset, err := arguments[1].Int32()
 	if err != nil {
 		return nil, err
 	}
 	length, err := arguments[2].Int32()
+	if err != nil {
+		return nil, err
+	}
+	// MIDP RMS permits a null data array when numBytes is zero. Games use
+	// this to create an empty first record before replacing its contents.
+	if reference == 0 {
+		if offset == 0 && length == 0 {
+			return []byte{}, nil
+		}
+		return nil, &JavaException{ClassName: "java/lang/NullPointerException", Message: "record data is null"}
+	}
+	contents, err := machine.Heap.ByteArray(reference)
 	if err != nil {
 		return nil, err
 	}

@@ -209,7 +209,7 @@ func (e *Execution) Run(ctx context.Context, budget uint64) (MachineResult, erro
 				if errors.As(err, &sleep) {
 					return MachineResult{Reason: StopSleeping, Instructions: executed + 1, Depth: len(frames), Sleep: sleep.Duration}, nil
 				}
-				if handled, dispatchErr := m.handleJavaException(ctx, frame, err); dispatchErr != nil {
+				if handled, dispatchErr := m.handleJavaException(ctx, &frames, err); dispatchErr != nil {
 					return MachineResult{Instructions: executed, Depth: len(frames)}, dispatchErr
 				} else if handled {
 					continue
@@ -279,44 +279,61 @@ func (m *Machine) instructionCache(code *classfile.Code) []cachedInstruction {
 	return cache
 }
 
-func (m *Machine) handleJavaException(ctx context.Context, frame *Frame, failure error) (bool, error) {
+func (m *Machine) handleJavaException(ctx context.Context, frames *[]*Frame, failure error) (bool, error) {
 	var exception *JavaException
 	if !errors.As(failure, &exception) {
 		return false, nil
 	}
-	for _, handler := range frame.Method.Code.Exceptions {
-		if frame.pc < uint32(handler.StartPC) || frame.pc >= uint32(handler.EndPC) {
-			continue
+	stack := *frames
+	for frameIndex := len(stack) - 1; frameIndex >= 0; frameIndex-- {
+		frame := stack[frameIndex]
+		checkPC := frame.pc
+		if frameIndex+1 < len(stack) && stack[frameIndex+1].callerPCValid {
+			checkPC = stack[frameIndex+1].callerPC
 		}
-		matches := handler.CatchType == 0
-		if !matches {
-			catchClass, ok := frame.Class.Pool.ClassName(handler.CatchType)
-			if !ok {
-				return false, fmt.Errorf("invalid exception catch type %d", handler.CatchType)
+		for _, handler := range frame.Method.Code.Exceptions {
+			if checkPC < uint32(handler.StartPC) || checkPC >= uint32(handler.EndPC) {
+				continue
 			}
-			var err error
-			matches, err = m.isAssignable(ctx, exception.ClassName, catchClass)
+			matches := handler.CatchType == 0
+			if !matches {
+				catchClass, ok := frame.Class.Pool.ClassName(handler.CatchType)
+				if !ok {
+					return false, fmt.Errorf("invalid exception catch type %d", handler.CatchType)
+				}
+				var err error
+				matches, err = m.isAssignable(ctx, exception.ClassName, catchClass)
+				if err != nil {
+					return false, err
+				}
+			}
+			if !matches {
+				continue
+			}
+			if os.Getenv("J2ME_REVIVAL_TRACE_EXCEPTIONS") != "" {
+				fmt.Fprintf(os.Stderr, "j2me caught exception: %s.%s pc=%d: %s\n", frame.Class.Name, frame.Method.Name, checkPC, exception)
+			}
+			for _, discarded := range stack[frameIndex+1:] {
+				if discarded.initializesClass != "" {
+					m.initMu.Lock()
+					delete(m.initialized, discarded.initializesClass)
+					m.initMu.Unlock()
+				}
+			}
+			stack = stack[:frameIndex+1]
+			reference, err := m.Heap.AllocateObject(exception.ClassName)
 			if err != nil {
 				return false, err
 			}
+			frame.stack = frame.stack[:0]
+			frame.stackSlots = 0
+			if err := frame.push(ReferenceValue(reference)); err != nil {
+				return false, err
+			}
+			frame.pc = uint32(handler.HandlerPC)
+			*frames = stack
+			return true, nil
 		}
-		if !matches {
-			continue
-		}
-		if os.Getenv("J2ME_REVIVAL_TRACE_EXCEPTIONS") != "" {
-			fmt.Fprintf(os.Stderr, "j2me caught exception: %s.%s pc=%d: %s\n", frame.Class.Name, frame.Method.Name, frame.pc, exception)
-		}
-		reference, err := m.Heap.AllocateObject(exception.ClassName)
-		if err != nil {
-			return false, err
-		}
-		frame.stack = frame.stack[:0]
-		frame.stackSlots = 0
-		if err := frame.push(ReferenceValue(reference)); err != nil {
-			return false, err
-		}
-		frame.pc = uint32(handler.HandlerPC)
-		return true, nil
 	}
 	return false, nil
 }
@@ -826,7 +843,7 @@ func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *F
 			return err
 		}
 		if receiver == 0 {
-			return fmt.Errorf("null receiver")
+			return &JavaException{ClassName: "java/lang/NullPointerException", Message: fmt.Sprintf("invoke %s.%s%s on null", reference.ClassName, reference.Name, reference.Descriptor)}
 		}
 	}
 
@@ -904,6 +921,8 @@ func (m *Machine) executeInvoke(ctx context.Context, frames *[]*Frame, caller *F
 		return err
 	}
 	callee.decoded = m.instructionCache(method.Code)
+	callee.callerPC = caller.pc
+	callee.callerPCValid = true
 	caller.pc += instruction.Size()
 	*frames = append(*frames, callee)
 	return nil
@@ -1026,6 +1045,10 @@ func (m *Machine) ensureInitialized(ctx context.Context, className string, frame
 		}
 		frame.decoded = m.instructionCache(method.Code)
 		frame.initializesClass = class.Name
+		if len(*frames) > 0 {
+			frame.callerPC = (*frames)[len(*frames)-1].pc
+			frame.callerPCValid = true
+		}
 		*frames = append(*frames, frame)
 	}
 	return true, nil

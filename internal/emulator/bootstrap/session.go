@@ -78,14 +78,21 @@ type inputEvent struct {
 
 // OpenSession constructs the MIDlet and starts startApp without owning a UI.
 func OpenSession(ctx context.Context, filename string, lifecycleBudget uint64, audioSinks ...engineaudio.Sink) (*Session, error) {
+	return OpenSessionWithDisplay(ctx, filename, lifecycleBudget, 240, 320, audioSinks...)
+}
+
+// OpenSessionWithDisplay constructs a MIDlet using the requested device
+// framebuffer. The Canvas natives and the actual RGBA buffer share these
+// dimensions so high-resolution and landscape games are not clipped.
+func OpenSessionWithDisplay(ctx context.Context, filename string, lifecycleBudget uint64, displayWidth, displayHeight int, audioSinks ...engineaudio.Sink) (*Session, error) {
 	storageBackend, err := defaultStorageBackend()
 	if err != nil {
 		return nil, err
 	}
-	return openSession(ctx, filename, lifecycleBudget, storageBackend, audioSinks...)
+	return openSession(ctx, filename, lifecycleBudget, storageBackend, displayWidth, displayHeight, audioSinks...)
 }
 
-func openSession(ctx context.Context, filename string, lifecycleBudget uint64, storageBackend storage.Store, audioSinks ...engineaudio.Sink) (*Session, error) {
+func openSession(ctx context.Context, filename string, lifecycleBudget uint64, storageBackend storage.Store, displayWidth, displayHeight int, audioSinks ...engineaudio.Sink) (*Session, error) {
 	if lifecycleBudget == 0 {
 		return nil, fmt.Errorf("lifecycle budget must be positive")
 	}
@@ -118,7 +125,7 @@ func openSession(ctx context.Context, filename string, lifecycleBudget uint64, s
 		return fail(err)
 	}
 	properties := map[string]string{"MIDlet-Name": metadata.Name, "MIDlet-Vendor": metadata.Vendor, "MIDlet-Version": metadata.Version}
-	natives := jvm.NewCLDCNativesWithClock(properties, realClock{})
+	natives := jvm.NewCLDCNativesWithDisplay(properties, realClock{}, displayWidth, displayHeight)
 	resourceProvider := jararchive.NewResourceProvider(inspector, file, info.Size())
 	if err := jvm.RegisterResourceNatives(natives, resourceProvider); err != nil {
 		return fail(err)
@@ -152,7 +159,7 @@ func openSession(ctx context.Context, filename string, lifecycleBudget uint64, s
 	if err := jvm.RegisterLCDUIImageResourceNative(natives, images, resourceProvider); err != nil {
 		return fail(err)
 	}
-	screen, err := framebuffer.New(240, 320)
+	screen, err := framebuffer.New(displayWidth, displayHeight)
 	if err != nil {
 		return fail(err)
 	}

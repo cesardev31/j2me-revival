@@ -221,6 +221,41 @@ func TestMachineDispatchesNativeJavaExceptionToHandler(t *testing.T) {
 	}
 }
 
+func TestMachineUnwindsJavaExceptionToCallerHandler(t *testing.T) {
+	pool := classfile.ConstantPool{{},
+		{Tag: classfile.ConstantUTF8, Text: "A"},                              // 1
+		{Tag: classfile.ConstantClass, First: 1},                              // 2
+		{Tag: classfile.ConstantUTF8, Text: "fail"},                           // 3
+		{Tag: classfile.ConstantUTF8, Text: "()V"},                            // 4
+		{Tag: classfile.ConstantNameAndType, First: 3, Second: 4},             // 5
+		{Tag: classfile.ConstantMethodRef, First: 2, Second: 5},               // 6
+		{Tag: classfile.ConstantUTF8, Text: "java/lang/Object"},               // 7
+		{Tag: classfile.ConstantClass, First: 7},                              // 8
+		{Tag: classfile.ConstantUTF8, Text: "hashCode"},                       // 9
+		{Tag: classfile.ConstantUTF8, Text: "()I"},                            // 10
+		{Tag: classfile.ConstantNameAndType, First: 9, Second: 10},            // 11
+		{Tag: classfile.ConstantMethodRef, First: 8, Second: 11},              // 12
+		{Tag: classfile.ConstantUTF8, Text: "java/lang/NullPointerException"}, // 13
+		{Tag: classfile.ConstantClass, First: 13},                             // 14
+	}
+	class := &classfile.Class{Name: "A", SuperName: "java/lang/Object", Pool: pool}
+	main := classfile.Member{
+		Name: "main", Descriptor: "()I",
+		Code: &classfile.Code{MaxStack: 1, Bytecode: []byte{0xb8, 0x00, 0x06, 0x03, 0xac, 0x57, 0x04, 0xac}, Exceptions: []classfile.ExceptionHandler{{StartPC: 0, EndPC: 3, HandlerPC: 5, CatchType: 14}}},
+	}
+	fail := classfile.Member{Name: "fail", Descriptor: "()V", Code: &classfile.Code{MaxStack: 1, Bytecode: []byte{0x01, 0xb6, 0x00, 0x0c, 0x57, 0xb1}}}
+	class.Methods = []classfile.Member{main, fail}
+	machine := NewMachine(mapLoader{"A": class}, NewHeap(), NewCLDCNatives(nil))
+	result, err := machine.Execute(context.Background(), class, &class.Methods[0], nil, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := result.Value.Int32()
+	if got != 1 {
+		t.Fatalf("caller catch returned %d, want 1", got)
+	}
+}
+
 func TestCLDCNativesReturnMIDletPropertyBytes(t *testing.T) {
 	heap := NewHeap()
 	registry := NewCLDCNatives(map[string]string{"MIDlet-Version": "1.0.2"})
@@ -274,6 +309,40 @@ func TestCanvasGetGameActionMapsDirectionalAndFireKeys(t *testing.T) {
 		if action != expected {
 			t.Fatalf("getGameAction(%d) = %d, want %d", keyCode, action, expected)
 		}
+	}
+}
+
+func TestCanvasDimensionsFollowDisplayProfile(t *testing.T) {
+	registry := NewCLDCNativesWithDisplay(nil, fixedClock{}, 640, 360)
+	for descriptor, expected := range map[string]int32{"getWidth": 640, "getHeight": 360} {
+		method, found := registry.lookup(MethodKey{"javax/microedition/lcdui/Canvas", descriptor, "()I"})
+		if !found {
+			t.Fatalf("Canvas.%s was not registered", descriptor)
+		}
+		result, err := method(context.Background(), nil, 0, nil)
+		if err != nil {
+			t.Fatalf("Canvas.%s: %v", descriptor, err)
+		}
+		got, _ := result.Value.Int32()
+		if got != expected {
+			t.Fatalf("Canvas.%s = %d, want %d", descriptor, got, expected)
+		}
+	}
+}
+
+func TestThrowablePrintStackTraceResolvesThroughHostExceptionHierarchy(t *testing.T) {
+	machine := NewMachine(mapLoader{}, NewHeap(), NewCLDCNatives(nil))
+	method, found, err := machine.resolveVirtualNative(
+		context.Background(),
+		"java/lang/IllegalArgumentException",
+		"printStackTrace",
+		"()V",
+	)
+	if err != nil || !found || method == nil {
+		t.Fatalf("resolve printStackTrace = %v, %v, %v", method, found, err)
+	}
+	if _, err := method(context.Background(), machine, 1, nil); err != nil {
+		t.Fatalf("printStackTrace: %v", err)
 	}
 }
 
