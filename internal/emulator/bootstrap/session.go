@@ -176,9 +176,13 @@ func openSession(ctx context.Context, filename string, lifecycleBudget uint64, s
 		return fail(err)
 	}
 	frames := newLatestFrames()
-	if err := jvm.RegisterLCDUIGraphicsNatives(natives, images, jvm.NewGraphicsStore(), screen, frames); err != nil {
+	graphics := jvm.NewGraphicsStore()
+	if err := jvm.RegisterLCDUIGraphicsNatives(natives, images, graphics, screen, frames); err != nil {
 		return fail(err)
 	}
+	heap.RegisterSweeper(media.Sweep)
+	heap.RegisterSweeper(images.Sweep)
+	heap.RegisterSweeper(graphics.Sweep)
 	machine := jvm.NewMachine(loader, heap, natives)
 	constructorResult, err := machine.Execute(ctx, class, constructor, []jvm.Value{jvm.ReferenceValue(receiver)}, lifecycleBudget)
 	if err != nil {
@@ -384,6 +388,11 @@ func (s *Session) Run(ctx context.Context, sliceBudget uint64) error {
 			copy(executions, executions[1:])
 			executions[len(executions)-1] = scheduled
 		}
+		active := make([]*jvm.Execution, len(executions))
+		for index := range executions {
+			active[index] = executions[index].execution
+		}
+		s.machine.CollectGarbage([]jvm.Reference{s.receiver}, active...)
 		runtime.Gosched()
 	}
 }

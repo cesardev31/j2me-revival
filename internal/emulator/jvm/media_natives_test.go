@@ -51,4 +51,12 @@ func TestPlayerGetControlReturnsAssociatedVolumeControl(t *testing.T) {
 	if control == 0 || media.controls[control] != player {
 		t.Fatalf("control %d is not associated with player %d", control, player)
 	}
+	again, err := getControl(context.Background(), machine, player, []Value{ReferenceValue(name)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	againControl, _ := again.Value.Reference()
+	if againControl != control {
+		t.Fatalf("getControl allocated %d then %d", control, againControl)
+	}
 }

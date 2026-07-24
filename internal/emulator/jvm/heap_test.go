@@ -55,3 +55,47 @@ func TestHeapArrayCopySupportsOverlappingRanges(t *testing.T) {
 		}
 	}
 }
+
+func TestHeapCollectPreservesReachableGraphAndSweepsSideStores(t *testing.T) {
+	heap := NewHeap()
+	root, _ := heap.AllocateObject("Root")
+	child, _ := heap.AllocateObject("Child")
+	unreachable, _ := heap.AllocateObject("Garbage")
+	if err := heap.PutField(root, FieldKey{Owner: "Root", Name: "child", Descriptor: "LChild;"}, ReferenceValue(child)); err != nil {
+		t.Fatal(err)
+	}
+	var swept []Reference
+	heap.RegisterSweeper(func(dead []Reference) { swept = append(swept, dead...) })
+	stats := heap.Collect([]Reference{root})
+	if stats.Before != 3 || stats.Live != 2 || stats.Collected != 1 {
+		t.Fatalf("GC stats = %+v", stats)
+	}
+	if _, err := heap.ClassName(child); err != nil {
+		t.Fatalf("reachable child was collected: %v", err)
+	}
+	if _, err := heap.ClassName(unreachable); err == nil {
+		t.Fatal("unreachable object survived collection")
+	}
+	if len(swept) != 1 || swept[0] != unreachable {
+		t.Fatalf("sweeper received %v, want [%d]", swept, unreachable)
+	}
+}
+
+func TestHeapCollectPreservesHashtableKeysAndValues(t *testing.T) {
+	heap := NewHeap()
+	table, _ := heap.AllocateObject("java/util/Hashtable")
+	if err := heap.InitializeHashtable(table); err != nil {
+		t.Fatal(err)
+	}
+	key := heap.AllocateString("key")
+	value, _ := heap.AllocateObject("Value")
+	if _, err := heap.HashtablePut(table, key, value); err != nil {
+		t.Fatal(err)
+	}
+	heap.Collect([]Reference{table})
+	for _, reference := range []Reference{key, value} {
+		if _, err := heap.ClassName(reference); err != nil {
+			t.Fatalf("Hashtable member %d was collected: %v", reference, err)
+		}
+	}
+}

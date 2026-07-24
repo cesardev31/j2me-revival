@@ -26,6 +26,43 @@ func TestMachineInvokesJavaMethod(t *testing.T) {
 	}
 }
 
+func TestMachineGarbageCollectionIncludesAllRuntimeRoots(t *testing.T) {
+	class := &classfile.Class{
+		Name: "Worker",
+		Methods: []classfile.Member{{
+			Name: "run", Descriptor: "()V",
+			Code: &classfile.Code{MaxLocals: 1, Bytecode: []byte{0xb1}},
+		}},
+	}
+	heap := NewHeap()
+	staticRoot, _ := heap.AllocateObject("Static")
+	runnableRoot, _ := heap.AllocateObject("Worker")
+	frameRoot, _ := heap.AllocateObject("Worker")
+	garbage, _ := heap.AllocateObject("Garbage")
+	machine := NewMachine(mapLoader{"Worker": class}, heap, nil)
+	machine.statics[FieldKey{Owner: "Worker", Name: "root", Descriptor: "Ljava/lang/Object;"}] = ReferenceValue(staticRoot)
+	if err := machine.EnqueueRunnable(runnableRoot); err != nil {
+		t.Fatal(err)
+	}
+	execution, err := machine.Start(context.Background(), class, &class.Methods[0], []Value{ReferenceValue(frameRoot)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	heap.allocationsSinceCollection = collectionAllocationInterval
+	stats := machine.CollectGarbage(nil, execution)
+	if stats.Collected != 1 {
+		t.Fatalf("collected %d objects, want 1", stats.Collected)
+	}
+	for _, reference := range []Reference{staticRoot, runnableRoot, frameRoot} {
+		if _, err := heap.ClassName(reference); err != nil {
+			t.Fatalf("runtime root %d was collected: %v", reference, err)
+		}
+	}
+	if _, err := heap.ClassName(garbage); err == nil {
+		t.Fatal("unreachable object survived runtime collection")
+	}
+}
+
 func TestMachineDispatchesInheritedObjectEquals(t *testing.T) {
 	class := &classfile.Class{
 		Name: "A", SuperName: "java/lang/Object", Pool: methodPool("A", "equals", "(Ljava/lang/Object;)Z"),

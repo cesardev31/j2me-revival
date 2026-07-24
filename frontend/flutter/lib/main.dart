@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:ffi/ffi.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 typedef _OpenNative = ffi.Uint64 Function(ffi.Pointer<ffi.Char>);
@@ -19,20 +20,22 @@ typedef _OpenSizedNative = ffi.Uint64 Function(
 typedef _OpenSizedDart = int Function(ffi.Pointer<ffi.Char>, int, int);
 typedef _StartNative = ffi.Int32 Function(ffi.Uint64);
 typedef _StartDart = int Function(int);
-typedef _FrameNative = ffi.Int32 Function(
+typedef _FrameLatestNative = ffi.Int32 Function(
   ffi.Uint64,
+  ffi.Uint64,
+  ffi.Int32,
   ffi.Pointer<ffi.Uint8>,
-  ffi.Uint64,
-);
-typedef _FrameDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
-typedef _FrameInfoNative = ffi.Int32 Function(
   ffi.Uint64,
   ffi.Pointer<ffi.Int>,
   ffi.Pointer<ffi.Int>,
   ffi.Pointer<ffi.Int>,
   ffi.Pointer<ffi.Uint64>,
 );
-typedef _FrameInfoDart = int Function(
+typedef _FrameLatestDart = int Function(
+  int,
+  int,
+  int,
+  ffi.Pointer<ffi.Uint8>,
   int,
   ffi.Pointer<ffi.Int>,
   ffi.Pointer<ffi.Int>,
@@ -160,6 +163,32 @@ class EngineFrame {
   final Uint8List pixels;
 }
 
+class _NativeFrameBuffer {
+  final width = calloc<ffi.Int>();
+  final height = calloc<ffi.Int>();
+  final stride = calloc<ffi.Int>();
+  final sequence = calloc<ffi.Uint64>();
+  ffi.Pointer<ffi.Uint8> pixels = ffi.nullptr;
+  int capacity = 0;
+
+  void ensureCapacity(int required) {
+    if (required <= capacity) return;
+    if (pixels != ffi.nullptr) calloc.free(pixels);
+    pixels = calloc<ffi.Uint8>(required);
+    capacity = required;
+  }
+
+  void dispose() {
+    if (pixels != ffi.nullptr) calloc.free(pixels);
+    calloc.free(width);
+    calloc.free(height);
+    calloc.free(stride);
+    calloc.free(sequence);
+    pixels = ffi.nullptr;
+    capacity = 0;
+  }
+}
+
 class EngineBridge {
   EngineBridge() {
     _library = _openLibrary();
@@ -167,9 +196,9 @@ class EngineBridge {
     _openSized = _library
         .lookupFunction<_OpenSizedNative, _OpenSizedDart>('J2ME_OpenSized');
     _start = _library.lookupFunction<_StartNative, _StartDart>('J2ME_Start');
-    _frame = _library.lookupFunction<_FrameNative, _FrameDart>('J2ME_Frame');
-    _frameInfo = _library
-        .lookupFunction<_FrameInfoNative, _FrameInfoDart>('J2ME_FrameInfo');
+    _frameLatest =
+        _library.lookupFunction<_FrameLatestNative, _FrameLatestDart>(
+            'J2ME_FrameLatest');
     _close = _library.lookupFunction<_CloseNative, _CloseDart>('J2ME_Close');
     _key = _library.lookupFunction<_KeyNative, _KeyDart>('J2ME_Key');
     _pointer =
@@ -189,8 +218,7 @@ class EngineBridge {
   late final _OpenDart _open;
   late final _OpenSizedDart _openSized;
   late final _StartDart _start;
-  late final _FrameDart _frame;
-  late final _FrameInfoDart _frameInfo;
+  late final _FrameLatestDart _frameLatest;
   late final _CloseDart _close;
   late final _KeyDart _key;
   late final _PointerDart _pointer;
@@ -199,6 +227,7 @@ class EngineBridge {
   late final _LastErrorDart _lastError;
   late final _InspectDart _inspect;
   late final _IconDart _icon;
+  final Map<int, _NativeFrameBuffer> _videoBuffers = {};
 
   static ffi.DynamicLibrary _openLibrary() {
     if (!Platform.isLinux) {
@@ -224,7 +253,11 @@ class EngineBridge {
   int openSized(String path, int width, int height) =>
       _withPath(path, (pointer) => _openSized(pointer, width, height));
   int start(int handle) => _start(handle);
-  int close(int handle) => _close(handle);
+  int close(int handle) {
+    _videoBuffers.remove(handle)?.dispose();
+    return _close(handle);
+  }
+
   int key(int handle, int key, bool pressed) =>
       _key(handle, key, pressed ? 1 : 0);
   int pointer(int handle, int x, int y, int action) =>
@@ -290,37 +323,39 @@ class EngineBridge {
     });
   }
 
-  EngineFrame frame(int handle) {
-    final width = calloc<ffi.Int>();
-    final height = calloc<ffi.Int>();
-    final stride = calloc<ffi.Int>();
-    final sequence = calloc<ffi.Uint64>();
-    try {
-      final length = _frameInfo(handle, width, height, stride, sequence);
-      if (length <= 0 || width.value <= 0 || height.value <= 0) {
-        throw StateError('El motor devolvió metadatos de video inválidos.');
-      }
-      final pointer = calloc<ffi.Uint8>(length);
-      try {
-        if (_frame(handle, pointer, length) < 0) {
-          throw StateError('El motor no pudo generar el frame.');
-        }
-        return EngineFrame(
-          width: width.value,
-          height: height.value,
-          stride: stride.value,
-          sequence: sequence.value,
-          pixels: Uint8List.fromList(pointer.asTypedList(length)),
-        );
-      } finally {
-        calloc.free(pointer);
-      }
-    } finally {
-      calloc.free(width);
-      calloc.free(height);
-      calloc.free(stride);
-      calloc.free(sequence);
+  EngineFrame? frameIfNew(
+    int handle,
+    int previousSequence,
+    bool hasPreviousFrame,
+    int capacity,
+  ) {
+    final buffer = _videoBuffers.putIfAbsent(handle, _NativeFrameBuffer.new);
+    buffer.ensureCapacity(capacity);
+    final length = _frameLatest(
+      handle,
+      previousSequence,
+      hasPreviousFrame ? 1 : 0,
+      buffer.pixels,
+      buffer.capacity,
+      buffer.width,
+      buffer.height,
+      buffer.stride,
+      buffer.sequence,
+    );
+    if (length == 0) return null;
+    if (length == -2) {
+      throw StateError('El framebuffer excede el perfil de pantalla activo.');
     }
+    if (length < 0 || buffer.width.value <= 0 || buffer.height.value <= 0) {
+      throw StateError('El motor no pudo copiar el frame más reciente.');
+    }
+    return EngineFrame(
+      width: buffer.width.value,
+      height: buffer.height.value,
+      stride: buffer.stride.value,
+      sequence: buffer.sequence.value,
+      pixels: Uint8List.fromList(buffer.pixels.asTypedList(length)),
+    );
   }
 
   T _withPath<T>(String path, T Function(ffi.Pointer<ffi.Char>) callback) {
@@ -375,7 +410,8 @@ const _controls = <_ControlDefinition>[
   _ControlDefinition(12, 'Numeral', LogicalKeyboardKey.keyR),
 ];
 
-class _GameLibraryPageState extends State<GameLibraryPage> {
+class _GameLibraryPageState extends State<GameLibraryPage>
+    with SingleTickerProviderStateMixin {
   EngineBridge? _bridge;
   List<GameEntry> _games = const [];
   String? _directory;
@@ -384,7 +420,7 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
   GameEntry? _selectedGame;
   int? _handle;
   ui.Image? _frameImage;
-  Timer? _frameTimer;
+  late final Ticker _frameTicker;
   bool _decodingFrame = false;
   final Set<LogicalKeyboardKey> _pressedKeys = {};
   late Map<int, LogicalKeyboardKey> _bindings;
@@ -402,13 +438,14 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
       for (final control in _controls) control.virtualKey: control.defaultKey,
     };
     HardwareKeyboard.instance.addHandler(_handleKeyboardEvent);
+    _frameTicker = createTicker((_) => unawaited(_refreshFrame()));
     unawaited(_loadBindings());
     _restoreLibrary();
   }
 
   @override
   void dispose() {
-    _frameTimer?.cancel();
+    _frameTicker.dispose();
     _releaseAllKeys();
     if (_handle != null) {
       _bridge?.close(_handle!);
@@ -645,7 +682,7 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
       setState(() => _status = '${game.name} no contiene un MIDlet válido.');
       return;
     }
-    _frameTimer?.cancel();
+    _frameTicker.stop();
     _releaseAllKeys();
     if (_handle != null) {
       _bridge?.close(_handle!);
@@ -673,10 +710,7 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
         _status = 'Ejecutando ${game.name}';
       });
       await _refreshFrame();
-      _frameTimer = Timer.periodic(
-        const Duration(milliseconds: 16),
-        (_) => _refreshFrame(),
-      );
+      _frameTicker.start();
     } catch (error) {
       if (mounted) setState(() => _status = 'Error al iniciar: $error');
     }
@@ -688,7 +722,7 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
     try {
       final handle = _handle!;
       if (_bridge!.state(handle) == 4) {
-        _frameTimer?.cancel();
+        _frameTicker.stop();
         final error = _bridge!.lastError(handle);
         if (mounted) {
           setState(() => _status = error.isEmpty
@@ -697,8 +731,13 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
         }
         return;
       }
-      final frame = _bridge!.frame(handle);
-      if (_frameImage != null && frame.sequence == _frameSequence) return;
+      final frame = _bridge!.frameIfNew(
+        handle,
+        _frameSequence,
+        _frameImage != null,
+        _frameWidth * _frameHeight * 4,
+      );
+      if (frame == null) return;
       final completer = Completer<ui.Image>();
       ui.decodeImageFromPixels(
         frame.pixels,
@@ -720,7 +759,7 @@ class _GameLibraryPageState extends State<GameLibraryPage> {
         _frameSequence = frame.sequence;
       });
     } catch (error) {
-      _frameTimer?.cancel();
+      _frameTicker.stop();
       if (mounted) setState(() => _status = 'Error de video: $error');
     } finally {
       _decodingFrame = false;

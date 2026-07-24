@@ -266,6 +266,39 @@ func J2ME_Frame(id C.uint64_t, destination *C.uint8_t, capacity C.uint64_t) C.in
 	return C.int(frame.Sequence)
 }
 
+//export J2ME_FrameLatest
+func J2ME_FrameLatest(id, afterSequence C.uint64_t, hasSequence C.int, destination *C.uint8_t, capacity C.uint64_t, width, height, stride *C.int, sequence *C.uint64_t) C.int {
+	r, ok := getRuntime(uint64(id))
+	if !ok || destination == nil {
+		return -1
+	}
+	frame, err := currentFrame(r)
+	if err != nil {
+		setError(r, err)
+		return -1
+	}
+	if hasSequence != 0 && frame.Sequence <= uint64(afterSequence) {
+		return 0
+	}
+	if uint64(len(frame.Pixels)) > uint64(capacity) {
+		return -2
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(destination)), len(frame.Pixels)), frame.Pixels)
+	if width != nil {
+		*width = C.int(frame.Width)
+	}
+	if height != nil {
+		*height = C.int(frame.Height)
+	}
+	if stride != nil {
+		*stride = C.int(frame.Stride)
+	}
+	if sequence != nil {
+		*sequence = C.uint64_t(frame.Sequence)
+	}
+	return C.int(len(frame.Pixels))
+}
+
 func currentFrame(r *runtime) (api.Frame, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -36,6 +36,7 @@ type heapEntry struct {
 	streamMark       int
 	streamClosed     bool
 	hashtable        map[hashtableKey]Reference
+	hashtableKeys    map[hashtableKey]Reference
 	randomSource     *rand.Rand
 	vector           []Reference
 	byteOutput       []byte
@@ -49,12 +50,102 @@ type hashtableKey struct {
 
 // Heap owns emulated objects behind stable numeric references.
 type Heap struct {
-	mu      sync.RWMutex
-	next    Reference
-	entries map[Reference]*heapEntry
+	mu                         sync.RWMutex
+	next                       Reference
+	entries                    map[Reference]*heapEntry
+	allocationsSinceCollection int
+	sweepers                   []func([]Reference)
 }
 
-func NewHeap() *Heap { return &Heap{next: 1, entries: make(map[Reference]*heapEntry)} }
+const collectionAllocationInterval = 128
+
+type GCStats struct {
+	Before    int
+	Live      int
+	Collected int
+}
+
+func NewHeap() *Heap {
+	return &Heap{next: 1, entries: make(map[Reference]*heapEntry)}
+}
+
+func (h *Heap) RegisterSweeper(sweeper func([]Reference)) {
+	if sweeper == nil {
+		return
+	}
+	h.mu.Lock()
+	h.sweepers = append(h.sweepers, sweeper)
+	h.mu.Unlock()
+}
+
+func (h *Heap) CollectionDue() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.allocationsSinceCollection >= collectionAllocationInterval
+}
+
+func (h *Heap) EntryCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.entries)
+}
+
+// Collect performs a stop-the-world mark-and-sweep over the emulated Java
+// heap. Callers must provide every reference held outside heap entries.
+func (h *Heap) Collect(roots []Reference) GCStats {
+	h.mu.Lock()
+	before := len(h.entries)
+	marked := make(map[Reference]struct{}, before)
+	stack := append([]Reference(nil), roots...)
+	markValue := func(value Value) {
+		if value.kind == ValueReference && value.raw != 0 {
+			stack = append(stack, Reference(value.raw))
+		}
+	}
+	for len(stack) > 0 {
+		reference := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if reference == 0 {
+			continue
+		}
+		if _, seen := marked[reference]; seen {
+			continue
+		}
+		entry := h.entries[reference]
+		if entry == nil {
+			continue
+		}
+		marked[reference] = struct{}{}
+		for _, value := range entry.fields {
+			markValue(value)
+		}
+		for _, value := range entry.elements {
+			markValue(value)
+		}
+		stack = append(stack, entry.vector...)
+		for key, value := range entry.hashtable {
+			stack = append(stack, value, entry.hashtableKeys[key])
+		}
+	}
+	dead := make([]Reference, 0, before-len(marked))
+	for reference := range h.entries {
+		if _, live := marked[reference]; live {
+			continue
+		}
+		dead = append(dead, reference)
+		delete(h.entries, reference)
+	}
+	live := len(h.entries)
+	h.allocationsSinceCollection = 0
+	sweepers := append([]func([]Reference){}, h.sweepers...)
+	h.mu.Unlock()
+	if len(dead) > 0 {
+		for _, sweeper := range sweepers {
+			sweeper(dead)
+		}
+	}
+	return GCStats{Before: before, Live: live, Collected: len(dead)}
+}
 
 func (h *Heap) AllocateObject(className string) (Reference, error) {
 	if className == "" {
@@ -98,6 +189,7 @@ func (h *Heap) InitializeHashtable(reference Reference) error {
 		return fmt.Errorf("unknown reference %d", reference)
 	}
 	entry.hashtable = make(map[hashtableKey]Reference)
+	entry.hashtableKeys = make(map[hashtableKey]Reference)
 	return nil
 }
 
@@ -399,6 +491,7 @@ func (h *Heap) HashtablePut(table, key, value Reference) (Reference, error) {
 	}
 	previous := entry.hashtable[resolved]
 	entry.hashtable[resolved] = value
+	entry.hashtableKeys[resolved] = key
 	return previous, nil
 }
 
@@ -418,6 +511,7 @@ func (h *Heap) HashtableRemove(table, key Reference) (Reference, error) {
 	}
 	previous := entry.hashtable[resolved]
 	delete(entry.hashtable, resolved)
+	delete(entry.hashtableKeys, resolved)
 	return previous, nil
 }
 
@@ -496,6 +590,7 @@ func (h *Heap) allocate(entry *heapEntry) Reference {
 	reference := h.next
 	h.next++
 	h.entries[reference] = entry
+	h.allocationsSinceCollection++
 	return reference
 }
 

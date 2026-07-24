@@ -87,12 +87,20 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+extern int J2ME_Inspect(char* path, char* destination, uint64_t capacity);
+extern int J2ME_Icon(char* path, uint8_t* destination, uint64_t capacity);
 extern uint64_t J2ME_Open(char* path);
+extern uint64_t J2ME_OpenSized(char* path, int width, int height);
+extern int J2ME_FrameInfo(uint64_t id, int* width, int* height, int* stride, uint64_t* sequence);
 extern int J2ME_Start(uint64_t id);
 extern int J2ME_Pause(uint64_t id);
 extern int J2ME_Resume(uint64_t id);
 extern int J2ME_Frame(uint64_t id, uint8_t* destination, uint64_t capacity);
+extern int J2ME_FrameLatest(uint64_t id, uint64_t afterSequence, int hasSequence, uint8_t* destination, uint64_t capacity, int* width, int* height, int* stride, uint64_t* sequence);
 extern int J2ME_Key(uint64_t id, int key, int pressed);
+extern int J2ME_Pointer(uint64_t id, int x, int y, int action);
+extern int J2ME_AudioAvailable(uint64_t id);
+extern int J2ME_State(uint64_t id);
 extern int J2ME_LastError(uint64_t id, char* destination, uint64_t capacity);
 extern int J2ME_Close(uint64_t id);
 

@@ -31,17 +31,46 @@ type mediaPlayer struct {
 // MediaStore owns Java Player state and delegates only normalized playback to
 // the independent audio service.
 type MediaStore struct {
-	mu       sync.Mutex
-	service  *engineaudio.Service
-	players  map[Reference]*mediaPlayer
-	controls map[Reference]Reference
+	mu             sync.Mutex
+	service        *engineaudio.Service
+	players        map[Reference]*mediaPlayer
+	controls       map[Reference]Reference
+	playerControls map[Reference]Reference
 }
+
+var (
+	mediaListenerKey = FieldKey{Owner: "j2me/internal/MediaStore", Name: "listener", Descriptor: "Ljavax/microedition/media/PlayerListener;"}
+	mediaControlKey  = FieldKey{Owner: "j2me/internal/MediaStore", Name: "control", Descriptor: "Ljavax/microedition/media/Control;"}
+	mediaPlayerKey   = FieldKey{Owner: "j2me/internal/MediaStore", Name: "player", Descriptor: "Ljavax/microedition/media/Player;"}
+)
 
 func NewMediaStore(service *engineaudio.Service) (*MediaStore, error) {
 	if service == nil {
 		return nil, fmt.Errorf("audio service is required")
 	}
-	return &MediaStore{service: service, players: make(map[Reference]*mediaPlayer), controls: make(map[Reference]Reference)}, nil
+	return &MediaStore{service: service, players: make(map[Reference]*mediaPlayer), controls: make(map[Reference]Reference), playerControls: make(map[Reference]Reference)}, nil
+}
+
+func (m *MediaStore) Sweep(dead []Reference) {
+	deadSet := make(map[Reference]struct{}, len(dead))
+	for _, reference := range dead {
+		deadSet[reference] = struct{}{}
+	}
+	m.mu.Lock()
+	for reference := range deadSet {
+		delete(m.players, reference)
+		delete(m.controls, reference)
+		delete(m.playerControls, reference)
+	}
+	for player, control := range m.playerControls {
+		_, playerDead := deadSet[player]
+		_, controlDead := deadSet[control]
+		if playerDead || controlDead {
+			delete(m.playerControls, player)
+			delete(m.controls, control)
+		}
+	}
+	m.mu.Unlock()
 }
 
 func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
@@ -233,8 +262,11 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 	}); err != nil {
 		return err
 	}
-	if err := register(MethodKey{"javax/microedition/media/Player", "addPlayerListener", "(Ljavax/microedition/media/PlayerListener;)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	if err := register(MethodKey{"javax/microedition/media/Player", "addPlayerListener", "(Ljavax/microedition/media/PlayerListener;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		listener, _ := arguments[0].Reference()
+		if err := machine.Heap.PutField(receiver, mediaListenerKey, ReferenceValue(listener)); err != nil {
+			return NativeResult{}, err
+		}
 		media.mu.Lock()
 		if player := media.players[receiver]; player != nil {
 			player.listener = listener
@@ -253,12 +285,25 @@ func RegisterMediaNatives(registry *NativeRegistry, media *MediaStore) error {
 		if !strings.Contains(name, "VolumeControl") {
 			return NativeResult{Value: ReferenceValue(0), HasValue: true}, nil
 		}
-		control, err := machine.Heap.AllocateObject("javax/microedition/media/control/VolumeControl")
+		media.mu.Lock()
+		control := media.playerControls[receiver]
+		media.mu.Unlock()
+		if control != 0 {
+			return NativeResult{Value: ReferenceValue(control), HasValue: true}, nil
+		}
+		control, err = machine.Heap.AllocateObject("javax/microedition/media/control/VolumeControl")
 		if err != nil {
+			return NativeResult{}, err
+		}
+		if err := machine.Heap.PutField(receiver, mediaControlKey, ReferenceValue(control)); err != nil {
+			return NativeResult{}, err
+		}
+		if err := machine.Heap.PutField(control, mediaPlayerKey, ReferenceValue(receiver)); err != nil {
 			return NativeResult{}, err
 		}
 		media.mu.Lock()
 		media.controls[control] = receiver
+		media.playerControls[receiver] = control
 		media.mu.Unlock()
 		return NativeResult{Value: ReferenceValue(control), HasValue: true}, nil
 	}

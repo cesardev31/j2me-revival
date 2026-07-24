@@ -31,8 +31,32 @@ type GraphicsStore struct {
 	canvasGraphics map[Reference]Reference
 }
 
+var (
+	graphicsOwnerKey = FieldKey{Owner: "j2me/internal/GraphicsStore", Name: "graphics", Descriptor: "Ljavax/microedition/lcdui/Graphics;"}
+	graphicsFontKey  = FieldKey{Owner: "j2me/internal/GraphicsStore", Name: "font", Descriptor: "Ljavax/microedition/lcdui/Font;"}
+)
+
 func NewGraphicsStore() *GraphicsStore {
 	return &GraphicsStore{contexts: make(map[Reference]*graphicsContext), canvasGraphics: make(map[Reference]Reference)}
+}
+
+func (s *GraphicsStore) Sweep(dead []Reference) {
+	deadSet := make(map[Reference]struct{}, len(dead))
+	for _, reference := range dead {
+		deadSet[reference] = struct{}{}
+	}
+	s.mu.Lock()
+	for reference := range deadSet {
+		delete(s.contexts, reference)
+	}
+	for owner, graphics := range s.canvasGraphics {
+		_, ownerDead := deadSet[owner]
+		_, graphicsDead := deadSet[graphics]
+		if ownerDead || graphicsDead {
+			delete(s.canvasGraphics, owner)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *GraphicsStore) create(heap *Heap, target *framebuffer.Buffer) (Reference, error) {
@@ -65,6 +89,9 @@ func (s *GraphicsStore) forCanvas(heap *Heap, canvas Reference, target *framebuf
 		s.canvasGraphics[canvas] = reference
 	}
 	s.mu.Unlock()
+	if err := heap.PutField(canvas, graphicsOwnerKey, ReferenceValue(reference)); err != nil {
+		return 0, err
+	}
 	return reference, nil
 }
 
@@ -140,8 +167,8 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 	}); err != nil {
 		return err
 	}
-	if err := register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "getGraphics", "()Ljavax/microedition/lcdui/Graphics;"}, func(_ context.Context, machine *Machine, _ Reference, _ []Value) (NativeResult, error) {
-		reference, err := graphics.create(machine.Heap, screen)
+	if err := register(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "getGraphics", "()Ljavax/microedition/lcdui/Graphics;"}, func(_ context.Context, machine *Machine, receiver Reference, _ []Value) (NativeResult, error) {
+		reference, err := graphics.forCanvas(machine.Heap, receiver, screen)
 		return NativeResult{Value: ReferenceValue(reference), HasValue: err == nil}, err
 	}); err != nil {
 		return err
@@ -163,7 +190,7 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 		if !mutable {
 			return NativeResult{}, &JavaException{ClassName: "java/lang/IllegalStateException", Message: "image is immutable"}
 		}
-		reference, err := graphics.create(machine.Heap, surface)
+		reference, err := graphics.forCanvas(machine.Heap, receiver, surface)
 		return NativeResult{Value: ReferenceValue(reference), HasValue: err == nil}, err
 	}); err != nil {
 		return err
@@ -174,8 +201,11 @@ func RegisterLCDUIGraphicsNatives(registry *NativeRegistry, images *ImageStore, 
 	}); err != nil {
 		return err
 	}
-	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "setFont", "(Ljavax/microedition/lcdui/Font;)V"}, func(_ context.Context, _ *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
+	if err := register(MethodKey{"javax/microedition/lcdui/Graphics", "setFont", "(Ljavax/microedition/lcdui/Font;)V"}, func(_ context.Context, machine *Machine, receiver Reference, arguments []Value) (NativeResult, error) {
 		font, _ := arguments[0].Reference()
+		if err := machine.Heap.PutField(receiver, graphicsFontKey, ReferenceValue(font)); err != nil {
+			return NativeResult{}, err
+		}
 		return NativeResult{}, graphics.with(receiver, func(state *graphicsContext) error {
 			state.font = font
 			return nil

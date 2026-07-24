@@ -178,6 +178,49 @@ func (m *Machine) Execute(ctx context.Context, class *classfile.Class, method *c
 	return execution.Run(ctx, budget)
 }
 
+// CollectGarbage reclaims unreachable emulated Java objects once the heap
+// reaches its allocation interval. It must be called while executions are
+// suspended between cooperative slices.
+func (m *Machine) CollectGarbage(extraRoots []Reference, executions ...*Execution) GCStats {
+	if m == nil || m.Heap == nil || !m.Heap.CollectionDue() {
+		return GCStats{}
+	}
+	roots := append([]Reference(nil), extraRoots...)
+	appendValue := func(value Value) {
+		if value.kind == ValueReference && value.raw != 0 {
+			roots = append(roots, Reference(value.raw))
+		}
+	}
+	m.staticsMu.RLock()
+	for _, value := range m.statics {
+		appendValue(value)
+	}
+	m.staticsMu.RUnlock()
+	m.runnableMu.Lock()
+	roots = append(roots, m.runnables...)
+	m.runnableMu.Unlock()
+	for _, execution := range executions {
+		if execution == nil {
+			continue
+		}
+		for _, frame := range execution.frames {
+			for _, value := range frame.locals {
+				appendValue(value)
+			}
+			for _, value := range frame.stack {
+				appendValue(value)
+			}
+			if frame.hasResult {
+				appendValue(frame.result)
+			}
+		}
+		if execution.finished && execution.result.HasValue {
+			appendValue(execution.result.Value)
+		}
+	}
+	return m.Heap.Collect(roots)
+}
+
 // Run advances an existing call stack by at most budget instructions.
 func (e *Execution) Run(ctx context.Context, budget uint64) (MachineResult, error) {
 	if e == nil || e.machine == nil {

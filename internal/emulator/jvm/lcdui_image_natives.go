@@ -63,6 +63,14 @@ func NewImageStore() *ImageStore {
 	return &ImageStore{images: make(map[Reference]storedImage)}
 }
 
+func (s *ImageStore) Sweep(dead []Reference) {
+	s.mu.Lock()
+	for _, reference := range dead {
+		delete(s.images, reference)
+	}
+	s.mu.Unlock()
+}
+
 func (s *ImageStore) bind(reference Reference, image bitmap.Image) {
 	s.mu.Lock()
 	s.images[reference] = storedImage{bitmap: image}

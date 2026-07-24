@@ -18,8 +18,9 @@ func TestLCDUIGraphicsFillRectWritesScreen(t *testing.T) {
 	}
 	heap := NewHeap()
 	machine := NewMachine(mapLoader{}, heap, registry)
+	canvas, _ := heap.AllocateObject("javax/microedition/lcdui/game/GameCanvas")
 	getGraphics, _ := registry.lookup(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "getGraphics", "()Ljavax/microedition/lcdui/Graphics;"})
-	result, err := getGraphics(context.Background(), machine, 1, nil)
+	result, err := getGraphics(context.Background(), machine, canvas, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,6 +37,36 @@ func TestLCDUIGraphicsFillRectWritesScreen(t *testing.T) {
 	offset := (1*frame.Width + 1) * 4
 	if frame.Pixels[offset] != 0x12 || frame.Pixels[offset+1] != 0x34 || frame.Pixels[offset+2] != 0x56 || frame.Pixels[offset+3] != 0xff {
 		t.Fatalf("filled pixel = %x", frame.Pixels[offset:offset+4])
+	}
+}
+
+func TestGameCanvasGetGraphicsReusesContext(t *testing.T) {
+	registry := NewNativeRegistry()
+	images := NewImageStore()
+	screen, _ := framebuffer.New(4, 3)
+	graphics := NewGraphicsStore()
+	if err := RegisterLCDUIGraphicsNatives(registry, images, graphics, screen); err != nil {
+		t.Fatal(err)
+	}
+	heap := NewHeap()
+	machine := NewMachine(mapLoader{}, heap, registry)
+	canvas, _ := heap.AllocateObject("javax/microedition/lcdui/game/GameCanvas")
+	getGraphics, _ := registry.lookup(MethodKey{"javax/microedition/lcdui/game/GameCanvas", "getGraphics", "()Ljavax/microedition/lcdui/Graphics;"})
+	first, err := getGraphics(context.Background(), machine, canvas, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := getGraphics(context.Background(), machine, canvas, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstReference, _ := first.Value.Reference()
+	secondReference, _ := second.Value.Reference()
+	if firstReference != secondReference {
+		t.Fatalf("getGraphics allocated %d then %d", firstReference, secondReference)
+	}
+	if len(graphics.contexts) != 1 {
+		t.Fatalf("graphics contexts = %d, want 1", len(graphics.contexts))
 	}
 }
 
